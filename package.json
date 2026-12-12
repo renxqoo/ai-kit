@@ -1,0 +1,17 @@
+{
+  "name": "ai-kit",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "examples/*"
+  ],
+  "scripts": {
+    "verify": "bun check && bun lint && bun fmt --check && bun test",
+    "fmt:check": "bun fmt --check"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "zod": "^4.0.0"
+  }
+}

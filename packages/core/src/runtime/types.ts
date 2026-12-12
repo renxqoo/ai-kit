@@ -1,0 +1,113 @@
+import type { AuthResolver } from "../auth/types.js";
+import type { CatalogProvider } from "../catalog/types.js";
+import type { AiKitError } from "../errors/index.js";
+import type { ToolHttpClient, ToolHttpRequest } from "../http/types.js";
+import type {
+  AnyLocalTool,
+  AuthIdentity,
+  InvocationChannel,
+  StructuredData,
+  ToolDescriptor,
+  ToolMeta,
+  ToolOutput,
+} from "../tool/types.js";
+
+export interface InvokeRequest {
+  tool: string;
+  input?: Record<string, unknown>;
+  /** Optional pre-resolved descriptor from a recent catalog lookup to avoid double-fetching. */
+  descriptor?: ToolDescriptor;
+  catalogVersion?: string;
+  /** Override the runtime's default AuthResolver for this call (used by multi-tenant Remote MCP). */
+  auth?: AuthResolver;
+  channel?: InvocationChannel;
+  dryRun?: boolean;
+  confirmed?: boolean;
+  idempotencyKey?: string;
+  signal?: AbortSignal;
+  traceId?: string;
+}
+
+export type InvokeResult<T extends StructuredData = StructuredData> =
+  | { ok: true; tool: string; data: T; meta?: ToolMeta }
+  | { ok: false; tool: string; error: AiKitError };
+
+export interface RemoteInvokeContext {
+  readonly auth: AuthIdentity | null;
+  readonly catalogVersion?: string;
+  readonly channel: InvocationChannel;
+  readonly dryRun: boolean;
+  readonly idempotencyKey?: string;
+  readonly signal?: AbortSignal;
+  readonly traceId: string;
+  readonly http: ToolHttpClient;
+}
+
+export interface RemoteInvoker {
+  invoke(
+    tool: ToolDescriptor,
+    input: Record<string, unknown>,
+    ctx: RemoteInvokeContext,
+  ): Promise<ToolOutput>;
+}
+
+export interface InvokeHookEvent {
+  readonly tool: ToolDescriptor;
+  readonly redactedInput: unknown;
+  readonly channel: InvocationChannel;
+  readonly dryRun: boolean;
+  readonly traceId: string;
+  readonly auth: AuthIdentity | null;
+}
+
+/** Minimal 4-hook extension contract covering auth/signing, tracing, and output shaping. */
+export interface RuntimePlugin {
+  readonly name: string;
+  beforeInvoke?(event: InvokeHookEvent): Promise<void> | void;
+  beforeHttp?(
+    request: Readonly<ToolHttpRequest>,
+    event: InvokeHookEvent,
+  ): Promise<ToolHttpRequest> | ToolHttpRequest;
+  afterInvoke?(
+    output: ToolOutput,
+    event: InvokeHookEvent,
+  ): Promise<ToolOutput | void> | ToolOutput | void;
+  onError?(error: AiKitError, event: InvokeHookEvent): Promise<void> | void;
+}
+
+export interface CreateRuntimeOptions {
+  baseUrl?: string;
+  timeoutMs?: number;
+  maxResponseBytes?: number;
+  fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+  tools?: readonly AnyLocalTool[];
+  catalog?: CatalogProvider;
+  invoker?: RemoteInvoker;
+  auth?: AuthResolver;
+  plugins?: readonly RuntimePlugin[];
+}
+
+export interface ToolRuntime {
+  readonly catalog: CatalogProvider;
+  readonly defaultAuth?: AuthResolver;
+  invoke<T extends StructuredData = StructuredData>(
+    request: InvokeRequest,
+  ): Promise<InvokeResult<T>>;
+  listTools(
+    auth?: AuthResolver,
+    options?: { refresh?: boolean; signal?: AbortSignal },
+  ): Promise<{
+    version: string;
+    tools: readonly ToolDescriptor[];
+  }>;
+  describeTool(
+    name: string,
+    auth?: AuthResolver,
+    options?: { refresh?: boolean; signal?: AbortSignal },
+  ): Promise<ToolDescriptor | null>;
+  searchTools(
+    query: string,
+    auth?: AuthResolver,
+    options?: { refresh?: boolean; signal?: AbortSignal },
+  ): Promise<readonly ToolDescriptor[]>;
+}
