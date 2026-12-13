@@ -12,7 +12,10 @@
  * - Unified RPC (`POST /v1/tools/:name/invoke`) + Declarative REST (`GET /api/docs/:id`)
  */
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import type { ToolDescriptor } from "@ai-kit/core/tool";
+import { AiKitError, ApiError, ValidationError } from "@ai-kit/core/errors";
+import { runIdempotent } from "@ai-kit/core/runtime";
+import { createMemoryStore } from "@ai-kit/core/store";
+import { isPlainRecord, validateToolInput, type ToolDescriptor } from "@ai-kit/core/tool";
 
 export interface DemoAccount {
   subject: string;
@@ -314,7 +317,7 @@ export async function startMockGateway(
       status: "pending",
     },
   ];
-  const idempotencyResults = new Map<string, DemoOrder>();
+  const receipts = createMemoryStore();
 
   const activeTokens = new Map<string, ActiveAccessToken>();
   const refreshTokens = new Map<string, ActiveRefreshToken>();
@@ -391,6 +394,19 @@ export async function startMockGateway(
     return record;
   }
 
+  async function setAccountTools(subject: string, toolNames: readonly string[]) {
+    const names = [...new Set(toolNames)].filter((name) => Object.hasOwn(toolRegistry, name));
+    const current = accountTools.get(subject) ?? [];
+    if (names.length === current.length && names.every((name, i) => name === current[i])) return;
+    accountTools.set(subject, names);
+    accountVersions.set(subject, (accountVersions.get(subject) ?? 1) + 1);
+    await options.onToolsChanged?.(subject);
+  }
+
+  function enableToolFor(subject: string, toolName: string) {
+    return setAccountTools(subject, [...(accountTools.get(subject) ?? []), toolName]);
+  }
+
   function getCatalogFor(subject: string): {
     version: string;
     etag: string;
@@ -398,19 +414,19 @@ export async function startMockGateway(
   } {
     const verNum = accountVersions.get(subject) ?? 1;
     const names = accountTools.get(subject) ?? [];
-    const tools = names.map((n) => toolRegistry[n]).filter((t): t is ToolDescriptor => Boolean(t));
+    const tools = names.map((name) => toolRegistry[name]!);
     const version = `2026-12-13.${subject}.v${verNum}`;
     const etag = `"${createHash("sha256").update(JSON.stringify({ version, names })).digest("hex").slice(0, 16)}"`;
     return { version, etag, tools };
   }
 
-  function handleToolInvoke(
+  async function handleToolInvoke(
     subject: string,
     toolName: string,
-    input: Record<string, unknown>,
-    dryRun: boolean,
+    body: unknown,
+    previewHeader: string | null,
     idempotencyKey: string | null,
-  ): Response {
+  ): Promise<Response> {
     const allowed = accountTools.get(subject) ?? [];
     if (!allowed.includes(toolName)) {
       return Response.json(
@@ -421,6 +437,28 @@ export async function startMockGateway(
         { status: 403 },
       );
     }
+
+    // A misspelled preview control must never be interpreted as a real write.
+    if (
+      !isPlainRecord(body) ||
+      Object.keys(body).some((key) => key !== "input" && key !== "dryRun") ||
+      (body.dryRun !== undefined && typeof body.dryRun !== "boolean")
+    ) {
+      throw new ValidationError({
+        subtype: "invalid_argument",
+        message: "Invalid invocation body",
+      });
+    }
+    const preview = previewHeader?.toLowerCase();
+    if (preview !== undefined && preview !== "true" && preview !== "false") {
+      throw new ValidationError({
+        subtype: "invalid_argument",
+        message: "X-Dry-Run must be true or false",
+      });
+    }
+    const descriptor = toolRegistry[toolName]!;
+    const input = await validateToolInput(descriptor.inputSchema, body.input);
+    const dryRun = preview === "true" || body.dryRun === true;
 
     if (toolName === "docs.list") {
       const tag = typeof input.tag === "string" ? input.tag.trim().toLowerCase() : "";
@@ -445,14 +483,9 @@ export async function startMockGateway(
         input.nextToken === undefined
           ? 0
           : filtered.findIndex((order) => order.id === input.nextToken) + 1;
-      if (
-        (input.nextToken !== undefined && !start) ||
-        !Number.isInteger(limit) ||
-        limit < 1 ||
-        limit > 50
-      ) {
+      if (input.nextToken !== undefined && !start) {
         return Response.json(
-          { subtype: "invalid_page", message: "Invalid order cursor or page size" },
+          { subtype: "invalid_page", message: "Invalid order cursor" },
           { status: 400 },
         );
       }
@@ -471,79 +504,81 @@ export async function startMockGateway(
       });
     }
 
-    if (toolName === "orders.create") {
-      const customer = String(input.customer ?? "");
-      const item = String(input.item ?? "");
-      const amount = Number(input.amount ?? 0);
-      if (dryRun) {
-        return Response.json({
-          data: {
-            preview: { action: "create_order", customer, item, amount, operator: subject },
-          },
-          meta: { dryRun: true },
-        });
-      }
+    async function writeOrder(fields: unknown[], operation: () => Record<string, unknown>) {
+      if (dryRun) return Response.json({ data: operation(), meta: { dryRun: true } });
       if (!idempotencyKey) {
-        return Response.json(
-          { subtype: "missing_idempotency_key", message: "Idempotency-Key is required" },
-          { status: 400 },
-        );
-      }
-      const key = JSON.stringify([subject, idempotencyKey]);
-      const previous = idempotencyResults.get(key);
-      if (previous) {
-        if (
-          previous.customer !== customer ||
-          previous.item !== item ||
-          previous.amount !== amount
-        ) {
-          return Response.json(
-            {
-              subtype: "idempotency_conflict",
-              message: "This idempotency key belongs to a different order",
-            },
-            { status: 409 },
-          );
+        if (descriptor.policy.mode === "write" && descriptor.policy.idempotency === "required") {
+          throw new ValidationError({
+            subtype: "missing_idempotency_key",
+            message: "Idempotency-Key is required",
+          });
         }
-        return Response.json({ data: previous, meta: { idempotentReplay: true } });
+        return Response.json({ data: operation() });
       }
-      const created: DemoOrder = {
-        id: `ord-${1001 + orders.length}`,
-        customer,
-        item,
-        amount,
-        status: "paid",
-      };
-      orders.push(created);
-      // Later refunds mutate the order, never the response to the original request.
-      idempotencyResults.set(key, { ...created });
-      return Response.json({ data: created });
+      // One slot per key keeps the original process-lifetime replay guarantee.
+      const { data, replayed } = await runIdempotent(
+        {
+          store: receipts,
+          scope: [subject, toolName, idempotencyKey],
+          key: idempotencyKey,
+          fingerprint: JSON.stringify(fields),
+          capacity: 1,
+        },
+        operation,
+      );
+      return Response.json({ data, ...(replayed ? { meta: { idempotentReplay: true } } : {}) });
+    }
+
+    if (toolName === "orders.create") {
+      const customer = String(input.customer);
+      const item = String(input.item);
+      const amount = Number(input.amount);
+      return writeOrder([customer, item, amount], () => {
+        if (dryRun)
+          return { preview: { action: "create_order", customer, item, amount, operator: subject } };
+        const created: DemoOrder = {
+          id: `ord-${1001 + orders.length}`,
+          customer,
+          item,
+          amount,
+          status: "paid",
+        };
+        orders.push(created);
+        return { ...created };
+      });
     }
 
     if (toolName === "orders.refund") {
-      const id = String(input.id ?? "");
-      const reason = String(input.reason ?? "");
-      const target = orders.find((o) => o.id === id);
-      if (!target) {
-        return Response.json({ message: `Order "${id}" not found` }, { status: 404 });
-      }
-      if (dryRun) {
-        return Response.json({
-          data: {
+      const { id, reason } = input;
+      return writeOrder([id, reason], () => {
+        const target = orders.find((order) => order.id === id);
+        if (!target) {
+          throw new ApiError({
+            code: 404,
+            subtype: "not_found",
+            message: `Order "${id}" not found`,
+          });
+        }
+        if (target.status !== "paid") {
+          throw new ValidationError({
+            code: 422,
+            subtype: "order_not_paid",
+            message: "Only paid orders can be refunded",
+          });
+        }
+        if (dryRun) {
+          return {
             preview: {
               action: "refund_order",
-              orderId: target.id,
+              orderId: id,
               amount: target.amount,
               currentStatus: target.status,
               reason,
             },
-          },
-          meta: { dryRun: true },
-        });
-      }
-      target.status = "refunded";
-      return Response.json({
-        data: { refunded: true, order: target, reason, operator: subject },
+          };
+        }
+        target.status = "refunded";
+        return { refunded: true, order: { ...target }, reason, operator: subject };
       });
     }
 
@@ -903,17 +938,19 @@ label{display:block;margin:8px 0}</style></head><body>
           return Response.json({ message: "Access token missing or expired" }, { status: 401 });
         }
         const toolName = decodeURIComponent(invokeMatch[1]);
-        const body = (await request.json().catch(() => ({}))) as {
-          input?: Record<string, unknown>;
-          dryRun?: boolean;
-        };
-        return handleToolInvoke(
-          auth.subject,
-          toolName,
-          body.input ?? {},
-          body.dryRun === true || request.headers.get("x-dry-run") === "true",
-          request.headers.get("idempotency-key"),
-        );
+        try {
+          return await handleToolInvoke(
+            auth.subject,
+            toolName,
+            await request.json().catch(() => null),
+            request.headers.get("x-dry-run"),
+            request.headers.get("idempotency-key"),
+          );
+        } catch (error) {
+          if (!(error instanceof AiKitError)) throw error;
+          const status = error.code ?? (error.subtype === "idempotency_conflict" ? 409 : 400);
+          return Response.json(error, { status });
+        }
       }
 
       // 11. Declarative REST business endpoint (`GET /api/docs/:id`, bound by `docs.get`)
@@ -944,15 +981,10 @@ label{display:block;margin:8px 0}</style></head><body>
           subject?: string;
           tool?: string;
         };
-        if (!body.subject || !body.tool || !toolRegistry[body.tool]) {
+        if (!body.subject || !body.tool || !Object.hasOwn(toolRegistry, body.tool)) {
           return Response.json({ message: "Invalid subject or tool" }, { status: 400 });
         }
-        const current = accountTools.get(body.subject) ?? [];
-        if (!current.includes(body.tool)) {
-          accountTools.set(body.subject, [...current, body.tool]);
-          accountVersions.set(body.subject, (accountVersions.get(body.subject) ?? 1) + 1);
-          await options.onToolsChanged?.(body.subject);
-        }
+        await enableToolFor(body.subject, body.tool);
         return Response.json({
           ok: true,
           subject: body.subject,
@@ -981,19 +1013,8 @@ label{display:block;margin:8px 0}</style></head><body>
         }
       }
     },
-    async setAccountTools(subject, toolNames) {
-      accountTools.set(subject, [...toolNames]);
-      accountVersions.set(subject, (accountVersions.get(subject) ?? 1) + 1);
-      await options.onToolsChanged?.(subject);
-    },
-    async enableToolFor(subject, toolName) {
-      const current = accountTools.get(subject) ?? [];
-      if (!current.includes(toolName)) {
-        accountTools.set(subject, [...current, toolName]);
-        accountVersions.set(subject, (accountVersions.get(subject) ?? 1) + 1);
-        await options.onToolsChanged?.(subject);
-      }
-    },
+    setAccountTools,
+    enableToolFor,
     async stop() {
       await server.stop(true);
     },

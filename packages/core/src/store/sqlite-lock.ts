@@ -1,9 +1,9 @@
 import type { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { InternalError } from "../errors/index.js";
 import { createKeyedMutex, makeCancelledError, sleepAbortable } from "./concurrency.js";
+import { storeKeyDigest } from "./key-digest.js";
 
 export interface SqliteLockOptions {
   timeoutMs?: number;
@@ -53,7 +53,7 @@ export async function withSqliteLock<T>(
       message: `Could not acquire local lock "${key}" within ${timeoutMs}ms`,
     });
 
-  const digest = createHash("sha256").update(key).digest("hex").slice(0, 32);
+  const digest = storeKeyDigest(key).slice(0, 32);
   const lockPath = join(dir, `.lock-${digest}.sqlite`);
 
   return intraProcessMutex.run(

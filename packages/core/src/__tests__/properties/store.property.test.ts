@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it, spyOn } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,6 +24,40 @@ async function inTempDir(operation: (dir: string) => Promise<void>) {
 }
 
 describe("Store properties", () => {
+  it("distinct UTF-16 keys survive reopening, deletion and independent lock acquisition", async () => {
+    await inTempDir(async (dir) => {
+      const writer = createFileStore({ dir });
+      for (const prefix of ["", "job-", "x".repeat(48)]) {
+        const keys = ["\ud800", "\udbff", "\udc00", "\udfff", "\ufffd", "💡"].map(
+          (suffix) => prefix + suffix,
+        );
+        const expected = new Map(keys.map((key, i) => [key, i]));
+        for (const [key, value] of expected) await writer.set(key, value);
+        const reader = createFileStore({ dir });
+        for (const [key, value] of expected) expect(await reader.get<number>(key)).toBe(value);
+        // Existing well-formed keys must keep their pre-upgrade document and lock paths.
+        for (const key of keys.filter((key) => key.isWellFormed())) {
+          const legacy = createHash("sha256").update(key).digest("hex");
+          expect(
+            readdirSync(join(dir, "data")).some((f) => f.endsWith(legacy.slice(0, 16) + ".json")),
+          ).toBe(true);
+          expect(readdirSync(join(dir, "locks"))).toContain(
+            ".lock-" + legacy.slice(0, 32) + ".sqlite",
+          );
+        }
+        await writer.transact(keys[0]!, () =>
+          withSqliteLock(join(dir, "locks"), keys[4]!, () => {}, { timeoutMs: 0 }),
+        );
+        for (const key of keys) {
+          await writer.delete(key);
+          expected.delete(key);
+          for (const other of keys)
+            expect(await reader.get<number>(other)).toBe(expected.get(other) ?? null);
+        }
+      }
+    });
+  });
+
   for (const backend of ["memory", "file"] as const) {
     it(`${backend}: a synchronous transaction closes before detached microtasks run`, async () => {
       await inTempDir(async (dir) => {

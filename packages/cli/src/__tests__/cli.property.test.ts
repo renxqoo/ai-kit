@@ -841,47 +841,34 @@ describe("@ai-kit/cli — Property Tests for Routing, Coercion, & Output Contrac
       runtime: createRuntime({ tools: [unionTool] }),
     });
 
-    it("handles mixed numeric, boolean and string union flags", async () => {
-      const ioUnion = makeIo();
-      expect(
-        await unionCli.execute(
-          [
-            "union",
-            "check",
-            "--val",
-            "3.5",
-            "--flag",
-            "true",
-            "--mixed=custom",
-            "--payload",
-            "42",
-            "--json",
-          ],
-          ioUnion,
-        ),
-      ).toBe(0);
-      expect(JSON.parse(ioUnion.out).data).toEqual({
-        val: 3.5,
-        flag: true,
-        mixed: "custom",
-        payload: "42",
+    it("mixed unions coerce only declared types and preserve non-object payload text", async () => {
+      await forAll({ runs: 24, seed: 824 }, async (rng, i) => {
+        const val = i === 0 ? 3.5 : rng.int(-100, 100) / 2;
+        const flag = i === 0 ? true : rng.pick([true, false, rng.int(2, 99)]);
+        const mixed = i === 0 ? "custom" : rng.bool() ? rng.bool() : rng.string("abc", 1, 6);
+        const payloads = ["42", "true", { a: 1 }, "false", "null", "[1]", { key: rng.int(1, 50) }];
+        const payload = payloads[i % payloads.length]!;
+        const raw = typeof payload === "string" ? payload : JSON.stringify(payload);
+        const io = makeIo();
+        expect(
+          await unionCli.execute(
+            [
+              "union",
+              "check",
+              "--val",
+              String(val),
+              "--flag",
+              String(flag),
+              "--mixed=" + mixed,
+              "--payload",
+              raw,
+              "--json",
+            ],
+            io,
+          ),
+        ).toBe(0);
+        expect(JSON.parse(io.out).data).toEqual({ val, flag, mixed, payload });
       });
-    });
-
-    it("recognizes objects in a string or object union", async () => {
-      const ioUnionObj = makeIo();
-      expect(
-        await unionCli.execute(["union", "check", "--payload", '{"a":1}', "--json"], ioUnionObj),
-      ).toBe(0);
-      expect(JSON.parse(ioUnionObj.out).data).toEqual({ payload: { a: 1 } });
-    });
-
-    it("preserves boolean text in a string or object union", async () => {
-      const ioUnionBoolStr = makeIo();
-      expect(
-        await unionCli.execute(["union", "check", "--payload", "true", "--json"], ioUnionBoolStr),
-      ).toBe(0);
-      expect(JSON.parse(ioUnionBoolStr.out).data).toEqual({ payload: "true" });
     });
 
     it("truncates wide TTY column names without misaligning the divider", async () => {

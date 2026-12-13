@@ -1,6 +1,7 @@
 import * as z from "zod";
 import { NetworkError, ValidationError } from "../errors/index.js";
 import { sleepAbortable } from "../store/concurrency.js";
+import { assertValidToolName } from "./contract.js";
 import { duration, withDeadline } from "./deadline.js";
 import { defineTool, type DefineToolOptions } from "./define.js";
 import { invalidOutcome, resolveOutcome, type TaskSnapshot, type TaskProgress } from "./outcome.js";
@@ -60,7 +61,7 @@ export async function waitForTask<T extends StructuredData = StructuredData>(
   const timeoutMs = duration(options.timeoutMs ?? 60_000, "timeoutMs");
   const intervalMs = duration(options.intervalMs ?? 1_000, "intervalMs");
   return withDeadline(waitLimit(id, timeoutMs), signal, (stopped) =>
-    poll(id, stopped, status, intervalMs, onProgress),
+    poll(id, stopped, status.bind(options), intervalMs, onProgress?.bind(options)),
   );
 }
 
@@ -112,7 +113,11 @@ export interface DefineTaskOptions<
 export function defineTask<Schema extends z.ZodObject, T extends StructuredData = StructuredData>(
   options: DefineTaskOptions<Schema, T>,
 ) {
-  const { name, start, status, cancel, intervalMs, timeoutMs, policy, ...definition } = options;
+  const { name, intervalMs, timeoutMs, policy } = options;
+  assertValidToolName(name);
+  const start = options.start.bind(options);
+  const status = options.status.bind(options);
+  const cancel = options.cancel?.bind(options);
   const limit = duration(timeoutMs ?? 60_000, "timeoutMs");
   if (intervalMs !== undefined) duration(intervalMs, "intervalMs");
   const common = {
@@ -123,9 +128,15 @@ export function defineTask<Schema extends z.ZodObject, T extends StructuredData 
   const byId = z.strictObject({ id: taskId });
   const tools: AnyLocalTool[] = [
     defineTool<Schema>({
-      ...definition,
       ...common,
       name: name + ".start",
+      input: options.input,
+      description: options.description,
+      examples: options.examples,
+      usageHint: options.usageHint,
+      positionalArgs: options.positionalArgs,
+      executionLimit: options.executionLimit?.bind(options),
+      dryRunPreview: options.dryRunPreview?.bind(options),
       policy: policy ?? { mode: "write", confirmation: "required" },
       run: async (ctx, input) => ({ data: checkTask(await start(ctx, input)) }),
     }),

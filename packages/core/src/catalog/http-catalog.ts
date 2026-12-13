@@ -216,6 +216,7 @@ function normalizeRemoteTool(raw: unknown, index: number): ToolDescriptor {
     inputSchema,
     policy,
     source: "remote",
+    ...(typeof raw.openWorld === "boolean" ? { openWorld: raw.openWorld } : {}),
     ...(Array.isArray(raw.examples) ? { examples: raw.examples.filter(isPlainRecord) } : {}),
     ...(typeof raw.usageHint === "string" ? { usageHint: raw.usageHint } : {}),
     ...(http ? { http } : {}),

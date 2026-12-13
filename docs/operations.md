@@ -74,6 +74,8 @@ This local example has no authentication. Configure the service's access control
 
 ## Results, tasks and repeated writes
 
+You can pass class instances to `defineTool` and `defineTask`. Their callbacks retain the original receiver. Keep registration fields stable after defining a tool.
+
 Pick the smallest contract for the operation. `defineTool` with `{ data }` keeps ordinary results opaque, including business fields called `ok`, `status` and `code`. No backend, tenant model, URL layout or process manager is assumed.
 
 ## Classify responses at the integration boundary
@@ -132,7 +134,7 @@ const app = createCli({ name: "company", tools, mcp: false });
 
 Each snapshot has a stable, nonblank `id`. Supply one of `queued`, `running`, `succeeded` with structured `data`, `failed` with a public `message`, or `cancelled`. Optional `progress` is a number from 0 to 100. Failed jobs raise an API error. A cancelled snapshot is inspectable, while waiting for it returns `task_cancelled`. No implicit polling occurs on submission. For CI, run the wait tool after a successful submission and check its exit code.
 
-- `intervalMs` defaults to 1000. `timeoutMs` defaults to 60000. The CLI can shorten one wait with `--timeout-ms`. Abort or timeout ends local observation. Explicit remote cancellation is separate. The runtime shares one execution deadline across the status handler, its default HTTP client, credential refresh and retry. Forward `ctx.signal` to third-party I/O so it can stop outstanding work.
+- `intervalMs` defaults to 1000. `timeoutMs` defaults to 60000. The CLI can shorten one wait with `--timeout-ms`. Abort or timeout ends local observation. Explicit remote cancellation is separate. The runtime shares one execution deadline across the status handler, its default HTTP client, credential refresh and retry. The default client combines that signal with any request and `beforeHttp` signals. The first abort stops the request. Forward `ctx.signal` to third-party I/O so it can stop outstanding work.
 - Ordinary local tools can also set `executionLimit: () => ({ timeoutMs: 5000 })`. This starts after discovery, validation and invocation checks. It cannot undo committed side effects. Reconcile an interrupted write with the provider before retrying.
 - Standalone SDK code can call `waitForTask({ id, status: (id, signal) => ..., onProgress })`. Runtime callers pass `onProgress` to `invoke`. CLI progress goes to stderr in human mode. JSON mode keeps a single result envelope. MCP clients can request numeric progress notifications using a progress token.
 - Multiple task families use ordinary tool discovery. They reserve no global flags or business fields. Register their tools under distinct prefixes and combine them using array spread.
@@ -142,6 +144,8 @@ Each snapshot has a stable, nonblank `id`. Supply one of `queued`, `running`, `s
 Pass `plugins` to `createRuntime`, `createCli({ name, tools, plugins })` or `createGatewayCli`. Use `beforeInvoke` to check authorization or verify an approval. Throw a `PolicyError` to block execution. A confirmation flag only indicates caller intent. The authoritative service should enforce the same policy.
 
 `onSettled(record, signal)` observes the invocation after processing. It includes the tool name, channel, trace ID, subject, timestamp, duration, preview flag, success flag and optional error category and subtype. It omits payloads, free-form error messages and tokens. Observers run in parallel with a default wait of 1000 ms each, configurable with `settleTimeoutMs`. A failed observer does not turn a completed write into a retry. This hook is best effort. Use a transactional log in the service for mandatory audit delivery.
+
+The runtime supplies `ctx.idempotencyKey` only for a write that proceeds past preview and confirmation checks. It validates the key, trims outer spaces and uses the same value for the automatic HTTP header on non-GET requests. Explicit header values take precedence.
 
 For cooperating callers, `runIdempotent({ store, scope, key, fingerprint, signal }, operation)` serializes operations in one scope and replays successful receipts. Use a stable scope such as `[tenant, subject, operation, resource]`, authorize before lookup and include all behavior-changing parameters in the fingerprint. Only hashes of the key, scope and fingerprint are stored alongside the returned data. Store small JSON-safe references. The default capacity is 100 successful receipts per scope. Evicted keys can run again. An exception stores no receipt.
 

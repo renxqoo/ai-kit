@@ -129,7 +129,7 @@ Both shortcuts expose `app.runtime`, use version `0.0.0` when omitted, and load 
 | Print local MCP client settings                           | `company mcp config`                               |
 | Start local MCP using the CLI session                     | `company mcp`                                      |
 
-Use a positional argument or its named flag once. Array flags can repeat. Booleans accept `--excited`, `--excited false`, `--excited=false` and `--no-excited` when available. Use `--` before a literal positional value such as `false` after a boolean flag. A separated `--dry-run false` is rejected to prevent accidental execution. Review previews before explicitly confirming writes.
+Use a positional argument or its named flag once. Repeat array flags in order. For a named value that starts with `--` or equals `-h` or `-y`, use the inline form, such as `--title=-h`. Booleans accept `--excited`, `--excited false`, `--excited=false` and `--no-excited` when available. Use `--` before a literal positional value such as `false` after a boolean flag. A separated `--dry-run false` is rejected to prevent accidental execution. Review previews before explicitly confirming writes.
 
 For read tools that declare a string `nextToken` and return paginated arrays, `--all` follows up to 50 pages. Use `--all=N` for a limit from 1 to 100. If `meta.pagination.complete` is false, continue with the same filters and `--next-token`. A tool's own `--all` field takes precedence. See the [interactive demo](examples/full-e2e-demo/README.md) for a working gateway.
 

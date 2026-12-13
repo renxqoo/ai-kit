@@ -264,7 +264,9 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
       const localMatch = localMap.get(request.tool);
       const provided = request.descriptor?.name === request.tool ? request.descriptor : undefined;
       if (provided || !options.catalog) {
-        const selected = provided ?? localMatch?.descriptor;
+        // A local descriptor is a lookup hint. Its schema and handler must come
+        // from the same registration even if the caller cached an older listing.
+        const selected = provided?.source === "remote" ? provided : localMatch?.descriptor;
         const offline = selected?.source === "local" && selected.requireAuth === false;
         authIdentity =
           offline && request.offlineError instanceof AuthenticationError
@@ -286,7 +288,7 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
             (tools) => tools.find((t) => t.name === request.tool),
           );
           catalogVersion = listed.version;
-          descriptor = match;
+          descriptor = match?.source === "local" ? (localMatch?.descriptor ?? null) : match;
         } catch (error) {
           if (localMatch?.descriptor.requireAuth === false && isOfflineFallbackError(error)) {
             if (error instanceof AuthenticationError) authIdentity = null;
@@ -314,14 +316,14 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
         redactedInput = redactSensitive(input, sensitiveFields);
       }
 
-      const localTool = descriptor.source === "local" ? localMap.get(descriptor.name) : undefined;
+      const localTool = descriptor.source === "local" ? localMatch : undefined;
       const validated = await validateToolInput(descriptor.inputSchema, input, localTool?.schema);
 
       redactedInput = sensitiveFields?.length
         ? redactSensitive(validated, sensitiveFields)
         : validated;
 
-      enforceWritePolicy(descriptor, {
+      const idempotencyKey = enforceWritePolicy(descriptor, {
         dryRun,
         confirmed: request.confirmed === true,
         idempotencyKey: request.idempotencyKey,
@@ -354,7 +356,7 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
             fetchImpl: options.fetch ?? gateway?.fetch,
             descriptor: descriptor!,
             auth: currentAuth,
-            idempotencyKey: request.idempotencyKey,
+            idempotencyKey,
             signal,
             plugins,
             hookEvent: eventForAttempt,
@@ -366,7 +368,7 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
             auth: currentAuth,
             channel,
             dryRun,
-            ...(request.idempotencyKey ? { idempotencyKey: request.idempotencyKey } : {}),
+            ...(idempotencyKey ? { idempotencyKey } : {}),
             ...(signal ? { signal } : {}),
             traceId,
           });
@@ -507,31 +509,31 @@ function isOfflineFallbackError(
 function enforceWritePolicy(
   tool: ToolDescriptor,
   state: { dryRun: boolean; confirmed: boolean; idempotencyKey?: string },
-): void {
+): string | undefined {
   if (state.dryRun && (tool.policy.mode !== "write" || tool.policy.dryRun !== true)) {
     throw new PolicyError({
       subtype: "dry_run_not_supported",
       message: `Tool "${tool.name}" does not support dry-run execution`,
     });
   }
-  if (tool.policy.mode !== "write") return;
-  if (tool.policy.confirmation === "required" && !state.dryRun && !state.confirmed) {
+  if (tool.policy.mode !== "write" || state.dryRun) return;
+  if (tool.policy.confirmation === "required" && !state.confirmed) {
     throw new ConfirmationRequiredError({
       subtype: "high_risk_write",
       message: `Tool "${tool.name}" is a write operation and requires explicit confirmation`,
       hint: "Review the parameters (or run with dry-run first), then confirm to proceed",
     });
   }
-  if (tool.policy.idempotency === "required" && !state.dryRun && !state.idempotencyKey?.trim()) {
+  if (tool.policy.idempotency === "required" && !state.idempotencyKey?.trim()) {
     throw new ValidationError({
       subtype: "missing_idempotency_key",
       message: `Tool "${tool.name}" requires an idempotencyKey for safe retries`,
       details: { param: "idempotencyKey" },
     });
   }
-  if (state.idempotencyKey !== undefined && !state.dryRun) {
-    assertSafeHeaderValue(state.idempotencyKey, "idempotencyKey");
-  }
+  if (state.idempotencyKey === undefined) return;
+  assertSafeHeaderValue(state.idempotencyKey, "idempotencyKey");
+  return state.idempotencyKey.trim();
 }
 
 interface AttemptHttpParams {
@@ -555,11 +557,10 @@ function createAttemptHttpClient(params: AttemptHttpParams): ToolHttpClient {
     maxResponseBytes: params.maxResponseBytes,
     fetch: params.fetchImpl,
     beforeRequest: async (rawReq) => {
-      let current: ToolHttpRequest = {
-        ...rawReq,
-        headers: { ...rawReq.headers },
-        ...(params.signal && !rawReq.signal ? { signal: params.signal } : {}),
-      };
+      let current: ToolHttpRequest = withRequestSignal(
+        { ...rawReq, headers: { ...rawReq.headers } },
+        params.signal,
+      );
 
       // Strictly scope gateway Bearer token to the configured `baseUrl` origin (防 SSRF token leak).
       if (
@@ -579,31 +580,38 @@ function createAttemptHttpClient(params: AttemptHttpParams): ToolHttpClient {
 
       if (
         params.idempotencyKey &&
-        !params.hookEvent.dryRun &&
         params.descriptor.policy.mode === "write" &&
         current.method !== "GET"
       ) {
         const headerName = params.descriptor.policy.idempotencyHeader ?? "idempotency-key";
         assertSafeIdempotencyHeader(headerName);
-        const trimmedKey = params.idempotencyKey.trim();
-        assertSafeHeaderValue(trimmedKey, "idempotencyKey");
         const lowerHeader = headerName.toLowerCase();
         const alreadySet = Object.keys(current.headers ?? {}).some(
           (k) => k.toLowerCase() === lowerHeader,
         );
         if (!alreadySet) {
-          current.headers = { ...current.headers, [headerName]: trimmedKey };
+          current.headers = { ...current.headers, [headerName]: params.idempotencyKey };
         }
       }
 
       for (const plugin of params.plugins) {
         if (plugin.beforeHttp) {
-          current = await plugin.beforeHttp(current, params.hookEvent);
+          const signal = current.signal;
+          current = withRequestSignal(await plugin.beforeHttp(current, params.hookEvent), signal);
         }
       }
       return current;
     },
   });
+}
+
+/** Request and plugin cancellation can shorten the invocation, never extend it. */
+function withRequestSignal(request: ToolHttpRequest, parent?: AbortSignal): ToolHttpRequest {
+  if (!parent || request.signal === parent) return request;
+  return {
+    ...request,
+    signal: request.signal ? AbortSignal.any([parent, request.signal]) : parent,
+  };
 }
 
 function isSameOriginTarget(

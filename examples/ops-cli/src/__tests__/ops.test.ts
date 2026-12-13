@@ -108,6 +108,29 @@ test("independent CLI processes serialize changes, preserve failed attempts and 
   }
 });
 
+test("older padded operation keys still replay successes and failed health checks", async () => {
+  for (const version of ["v1.1.0", "v1.3.0-rc.1"]) {
+    const store = createMemoryStore();
+    const { runtime } = createOpsCli(store);
+    const input = { env: "prod", version };
+    const apply = (idempotencyKey: string) =>
+      runtime.invoke({ tool: "deploy", input, confirmed: true, idempotencyKey });
+    await apply("key");
+    const journal = (await store.get<{ events: { key: string }[] }>("prod"))!;
+    journal.events[0]!.key = " key  ";
+    await store.set("prod", journal);
+    for (const key of ["key", " key", "key  "]) {
+      const result = await apply(key);
+      expect(result.ok).toBe(version === "v1.1.0");
+      expect(result.ok ? result.data : result.error.details).toMatchObject({
+        revision: 1,
+        replayed: true,
+      });
+      expect(await store.get("prod")).toEqual(journal);
+    }
+  }
+});
+
 test("all 125 three-step traces preserve the healthy chain and consume rollback targets", async () => {
   const actions = ["v1.1.0", "v1.2.0", "v1.3.0-rc.1", "previous", "initial"];
   for (let trace = 0; trace < actions.length ** 3; trace++) {

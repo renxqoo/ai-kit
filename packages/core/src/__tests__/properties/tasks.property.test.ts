@@ -13,8 +13,137 @@ import {
   waitForTask,
   type TaskSnapshot,
   type ToolDescriptor,
+  type ToolExecutionContext,
   type InvocationRecord,
 } from "../../index.js";
+
+it("task and tool callbacks retain their instance across preview, execution and polling", async () => {
+  class Provider {
+    #id = "result";
+    get id() {
+      return this.#id;
+    }
+    readonly observed: string[] = [];
+    onProgress() {
+      this.observed.push(this.#id);
+    }
+    readonly name = "job";
+    readonly policy = { mode: "write", dryRun: true } as const;
+    get input() {
+      return z.object({ label: z.string() });
+    }
+    get description() {
+      return this.#id;
+    }
+    executionLimit() {
+      return { timeoutMs: this.#id.length * 1000 };
+    }
+    dryRunPreview() {
+      return { data: { preview: this.#id } };
+    }
+    run() {
+      return { data: { id: this.#id } };
+    }
+    start() {
+      return { state: "queued", id: this.#id } as const;
+    }
+    status() {
+      return { state: "succeeded", id: this.#id, data: { value: this.#id } } as const;
+    }
+    cancel() {
+      return { state: "cancelled", id: this.#id } as const;
+    }
+  }
+  const provider = new Provider();
+  expect(await waitForTask(provider)).toEqual({ data: { value: "result" } });
+  expect(provider.observed).toEqual(["result"]);
+  const runtime = createRuntime({ tools: [defineTool(provider), ...defineTask(provider)] });
+  const id = "result";
+  for (const tool of ["job", "job.start"]) {
+    expect((await runtime.describeTool(tool))?.description).toBe(id);
+    expect(await runtime.invoke({ tool })).toMatchObject({
+      ok: false,
+      error: { subtype: "invalid_argument" },
+    });
+    const input = { label: "demo" };
+    expect(await runtime.invoke({ tool, input, dryRun: true })).toMatchObject({
+      ok: true,
+      data: { preview: id },
+      meta: { dryRun: true },
+    });
+    expect(await runtime.invoke({ tool, input })).toMatchObject({ ok: true, data: { id } });
+  }
+  for (const [tool, data] of [
+    ["job.status", { state: "succeeded", id, data: { value: id } }],
+    ["job.wait", { value: id }],
+    ["job.cancel", { state: "cancelled", id }],
+  ] as const) {
+    expect(await runtime.invoke({ tool, input: { id }, confirmed: true })).toMatchObject({
+      ok: true,
+      data,
+    });
+  }
+});
+
+it("a task family name must be valid before appending the operation", () => {
+  for (const name of [undefined, null, true, ["jobs"], "", ".jobs", "a."]) {
+    expect(() =>
+      defineTask({
+        name: name as string,
+        input: z.object({}),
+        start: () => ({ id: "a", state: "queued" }),
+        status: () => ({ id: "a", state: "running" }),
+      }),
+    ).toThrow(expect.objectContaining({ subtype: "invalid_tool_name" }));
+  }
+});
+
+it("request, plugin, caller and deadline cancellation each reach an in-flight task HTTP request", async () => {
+  for (const stop of ["caller", "deadline", "request", "plugin"] as const) {
+    const caller = new AbortController();
+    const request = new AbortController();
+    const plugin = new AbortController();
+    let httpSignal: AbortSignal | undefined;
+    const runtime = createRuntime({
+      baseUrl: "https://service.example",
+      plugins: [{ name: "request", beforeHttp: (req) => ({ ...req, signal: plugin.signal }) }],
+      fetch: async (_, init) => {
+        httpSignal = init!.signal!;
+        if (stop !== "deadline") {
+          ({ caller, request, plugin })[stop].abort();
+          return Response.json({});
+        }
+        const signal = httpSignal;
+        return new Promise<Response>((_, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      },
+      tools: defineTask({
+        name: "job",
+        input: z.object({}),
+        timeoutMs: stop === "deadline" ? 25 : 1000,
+        start: () => ({ id: "a", state: "queued" }),
+        async status(ctx: ToolExecutionContext, id) {
+          await ctx.http.get("/check", { signal: request.signal });
+          return { id, state: "succeeded", data: {} };
+        },
+      }),
+    });
+    const result = await runtime.invoke({
+      tool: "job.wait",
+      input: { id: "a" },
+      signal: caller.signal,
+    });
+    expect(result, stop).toMatchObject({
+      ok: false,
+      error: { subtype: stop === "deadline" ? "task_timeout" : "cancelled" },
+    });
+    expect(httpSignal?.aborted, stop).toBe(true);
+    for (const [name, controller] of Object.entries({ caller, request, plugin })) {
+      expect(controller.signal.aborted).toBe(name === stop);
+    }
+  }
+});
 
 it("mapping is opt-in for both REST and gateway envelopes and never guesses business fields", async () => {
   for (const rest of [false, true]) {
@@ -221,6 +350,52 @@ it("confirmation, previews, cancellation and per-call identity are independent f
     });
   }
   expect([starts, cancels]).toEqual([3, 3]);
+});
+
+it("all 1,875 four-step receipt traces match the last successful writes at capacities 1–3", async () => {
+  const actions = [
+    { key: "a", fingerprint: "first", fail: false },
+    { key: " a ", fingerprint: "second", fail: false },
+    { key: "a", fingerprint: "first", fail: true },
+    { key: "b", fingerprint: "first", fail: false },
+    { key: "c", fingerprint: "first", fail: false },
+  ];
+  for (const capacity of [1, 2, 3]) {
+    for (let trace = 0; trace < actions.length ** 4; trace++) {
+      const store = createMemoryStore();
+      const history: { key: string; fingerprint: string; revision: number }[] = [];
+      let attempts = 0;
+      for (let step = 0; step < 4; step++) {
+        const { key, fingerprint, fail } =
+          actions[Math.floor(trace / actions.length ** step) % actions.length]!;
+        const prior = history.slice(-capacity).find((event) => event.key === key.trim());
+        const before = attempts;
+        const result = runIdempotent(
+          { store, key, fingerprint, capacity, scope: ["orders"] },
+          () => {
+            attempts++;
+            if (fail) throw new Error("rejected");
+            return { revision: step };
+          },
+        );
+        const label = `capacity ${capacity}, trace ${trace}, step ${step}`;
+        if (prior && prior.fingerprint !== fingerprint) {
+          await expect(result, label).rejects.toMatchObject({ subtype: "idempotency_conflict" });
+        } else if (!prior && fail) {
+          await expect(result, label).rejects.toThrow("rejected");
+        } else {
+          const receipt = await result;
+          expect(receipt, label).toEqual({
+            replayed: !!prior,
+            data: { revision: prior?.revision ?? step },
+          });
+          receipt.data.revision = -1;
+          if (!prior) history.push({ key: key.trim(), fingerprint, revision: step });
+        }
+        expect(attempts - before, label).toBe(prior ? 0 : 1);
+      }
+    }
+  }
 });
 
 it("write receipts serialize across callers, isolate scopes, reject conflicts and bound retention", async () => {

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   mkdirSync,
@@ -11,6 +11,7 @@ import {
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { InternalError } from "../errors/index.js";
+import { storeKeyDigest } from "./key-digest.js";
 import { withSqliteLock } from "./sqlite-lock.js";
 import { runTransaction } from "./transaction.js";
 import type { StoreTransaction, TransactionalStore } from "./types.js";
@@ -51,7 +52,7 @@ export function createFileStore(options: FileStoreOptions): TransactionalStore {
 
   const filePathFor = (key: string): string => {
     const safe = key.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 48);
-    const hash = createHash("sha256").update(key).digest("hex").slice(0, 16);
+    const hash = storeKeyDigest(key).slice(0, 16);
     return join(dataDir, `${safe || "entry"}-${hash}.json`);
   };
 

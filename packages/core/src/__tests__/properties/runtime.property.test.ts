@@ -5,12 +5,96 @@ import {
   PolicyError,
   createHttpCatalog,
   createRuntime,
+  defineService,
   defineTool,
   type ToolPolicy,
 } from "../../index.js";
 import { forAll } from "../pbt.js";
 
 const baseUrl = "https://gateway.example";
+
+it("a pre-resolved local name always uses the installed schema and never falls through to remote", async () => {
+  const tool = "find";
+  const previous = defineTool({ name: tool, run: () => ({ data: null }) });
+  const calls: string[] = [];
+  const current = defineService({
+    operations: [
+      {
+        name: tool,
+        inputSchema: {
+          type: "object",
+          required: ["query"],
+          properties: { query: { type: "string" } },
+        },
+        policy: { mode: "read" },
+      },
+    ],
+    invoke(_, input) {
+      calls.push("local");
+      return { data: input };
+    },
+  });
+  for (const installed of [false, true]) {
+    const runtime = createRuntime({
+      tools: installed ? current : [],
+      invoker: {
+        async invoke() {
+          calls.push("remote");
+          return { data: null };
+        },
+      },
+    });
+    for (const descriptor of [
+      undefined,
+      previous.descriptor,
+      structuredClone(previous.descriptor),
+    ]) {
+      for (const input of [{}, { query: 1 }, { query: "word" }]) {
+        calls.length = 0;
+        const result = await runtime.invoke({ tool, descriptor, input });
+        const valid = installed && typeof input.query === "string";
+        expect(calls).toEqual(valid ? ["local"] : []);
+        if (valid) expect(result).toMatchObject({ ok: true, data: input });
+        else
+          expect(result).toMatchObject({
+            ok: false,
+            error: { subtype: installed ? "invalid_argument" : "tool_not_found" },
+          });
+      }
+    }
+  }
+});
+
+it("write handlers and HTTP requests see one normalized key and previews see none", async () => {
+  const sent: (string | null)[] = [];
+  const runtime = createRuntime({
+    baseUrl,
+    fetch: async (_, init) => {
+      sent.push(new Headers(init?.headers).get("idempotency-key"));
+      return Response.json({});
+    },
+    tools: [
+      defineTool({
+        name: "write",
+        policy: { mode: "write", dryRun: true, idempotency: "optional" },
+        dryRunPreview: (ctx) => ({ data: { key: ctx.idempotencyKey ?? null } }),
+        async run(ctx) {
+          await ctx.http.post("/write", {});
+          return { data: { key: ctx.idempotencyKey ?? null } };
+        },
+      }),
+    ],
+  });
+  for (const idempotencyKey of [" key", "key  ", " k e y ", "key", undefined]) {
+    for (const dryRun of [true, false]) {
+      sent.length = 0;
+      const result = await runtime.invoke({ tool: "write", idempotencyKey, dryRun });
+      const key = dryRun ? null : (idempotencyKey?.trim() ?? null);
+      expect(result).toMatchObject({ ok: true, data: { key } });
+      expect(sent).toEqual(dryRun ? [] : [key]);
+    }
+  }
+});
 
 it("offline discovery and dispatch agree and retain the original failure on a miss", async () => {
   const errors = [

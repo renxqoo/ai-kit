@@ -1,5 +1,5 @@
 import { expect, it } from "bun:test";
-import { join, relative, resolve, sep } from "node:path";
+import { join, posix, relative, resolve, sep } from "node:path";
 
 const root = join(import.meta.dir, "../../../../..");
 const layers: Record<string, number> = {
@@ -32,7 +32,14 @@ async function buildGraph(entries: string[]) {
 }
 
 it("the shipped SDK dependency graph is acyclic and every core edge stays within or below its layer", async () => {
-  const entries = ["core", "cli", "mcp"].map((pkg) => "packages/" + pkg + "/src/index.ts");
+  const entries: string[] = [];
+  for (const pkg of ["core", "cli", "mcp"]) {
+    const dir = "packages/" + pkg;
+    const manifest = await Bun.file(join(root, dir, "package.json")).json();
+    for (const entry of Object.values<string>(manifest.exports)) {
+      entries.push(posix.join(dir, entry));
+    }
+  }
   const graph = await buildGraph(entries);
   const visiting = new Set<string>();
   const visited = new Set<string>();
@@ -61,7 +68,7 @@ it("the remote example loads only stateless ai-kit modules", async () => {
   for (const [file, imports] of graph) {
     if (!file.startsWith("packages/")) continue;
     expect(file).not.toMatch(
-      /\/(?:store\/(?:file-store|sqlite-lock|local)|auth\/(?:session|client|callback-server)|tool\/define)\.ts$/,
+      /\/(?:store\/(?:file-store|sqlite-lock|key-digest|local)|auth\/(?:session|client|callback-server)|tool\/(?:define|task))\.ts$/,
     );
     for (const path of imports) {
       expect(path).not.toMatch(

@@ -1,6 +1,7 @@
 import { expect, it, setSystemTime } from "bun:test";
 import { createHttpCatalog, createRuntime, defineService, defineTool } from "@ai-kit/core";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import Ajv2020 from "ajv/dist/2020.js";
 import * as z from "zod";
 import { forAll } from "../../../core/src/__tests__/pbt.js";
 import { createHttpMcpHandler, type HttpMcpController } from "../index.js";
@@ -51,6 +52,173 @@ async function list(mcp: HttpMcpController) {
   };
   return result?.tools;
 }
+
+it("2020-12 tuple validation matches direct and meta calls for each position and length", async () => {
+  const runtime = createRuntime({
+    tools: [
+      defineTool({
+        name: "point",
+        input: z.object({ point: z.tuple([z.int(), z.boolean()]) }),
+        run: (_, data) => ({ data }),
+      }),
+    ],
+  });
+  const direct = createHttpMcpHandler({ ...app, runtime, mode: "direct" });
+  const meta = createHttpMcpHandler({ ...app, runtime, mode: "meta" });
+  try {
+    const schema = (await list(direct))![0]!.inputSchema;
+    expect(schema.$schema).toBe("https://json-schema.org/draft/2020-12/schema");
+    const validate = new Ajv2020().compile(schema);
+    for (const x of [0, -1, 1.5, "1"]) {
+      for (const y of [true, false, "true"]) {
+        for (const point of [[x], [x, y], [x, y, 0]]) {
+          const valid = point.length === 2 && Number.isInteger(x) && typeof y === "boolean";
+          const input = { point };
+          expect(validate(input)).toBe(valid);
+          for (const result of [
+            await call(direct, "point", input),
+            await call(meta, "invoke_tool", { name: "point", input }),
+          ]) {
+            if (valid) expect(result.data).toEqual(input);
+            else expect(result.error?.subtype).toBe("invalid_argument");
+          }
+        }
+      }
+    }
+  } finally {
+    await Promise.all([direct.close(), meta.close()]);
+  }
+});
+
+it("gateway openWorld is independent of dispatch location in direct and meta discovery", async () => {
+  for (const openWorld of [false, true, undefined]) {
+    const runtime = createRuntime({
+      catalog: createHttpCatalog({
+        baseUrl: "https://gateway.example",
+        fetch: async () => Response.json({ tools: [{ name: "compute", openWorld }] }),
+      }),
+    });
+    const mcp = createHttpMcpHandler({ ...app, runtime, mode: "direct" });
+    const meta = createHttpMcpHandler({ ...app, runtime, mode: "meta" });
+    try {
+      expect(await list(mcp)).toMatchObject([
+        { name: "compute", annotations: { openWorldHint: openWorld ?? true } },
+      ]);
+      const descriptor = (await call(meta, "describe_tool", { name: "compute" })).data;
+      expect(descriptor).toEqual(await runtime.describeTool("compute"));
+      expect((descriptor as { openWorld?: boolean }).openWorld).toBe(openWorld);
+    } finally {
+      await Promise.all([mcp.close(), meta.close()]);
+    }
+  }
+});
+
+it("meta invocation never ignores misplaced write controls, including a direct-mode preview", async () => {
+  let writes = 0;
+  const runtime = createRuntime({
+    tools: [
+      defineTool({
+        name: "create",
+        input: z.looseObject({}),
+        policy: { mode: "write", dryRun: true },
+        run(_, data) {
+          writes++;
+          return { data };
+        },
+      }),
+    ],
+  });
+  for (const mode of ["meta", "adaptive"] as const) {
+    const mcp = createHttpMcpHandler({ ...app, mode, adaptiveThreshold: 0, runtime });
+    try {
+      const published = (await list(mcp))!.find((t) => t.name === "invoke_tool")!;
+      const validate = new AjvJsonSchemaValidator().getValidator(published.inputSchema);
+      for (const field of ["_dryRun", "_confirm", "_idempotencyKey", "dry_run", "dryrun"]) {
+        const input = { [field]: field === "_idempotencyKey" ? "key" : true };
+        const invalid = { name: "create", ...input };
+        const result = await call(mcp, "invoke_tool", invalid);
+        expect(writes).toBe(0);
+        expect(result.error?.subtype).toBe("invalid_argument");
+        expect(validate(invalid).valid).toBe(false);
+        const valid = { name: "create", input, dryRun: true };
+        expect(validate(valid).valid).toBe(true);
+        expect(await call(mcp, "invoke_tool", valid)).toMatchObject({ data: { preview: input } });
+        expect(writes).toBe(0);
+      }
+    } finally {
+      await mcp.close();
+    }
+  }
+});
+
+it("direct writes reject misplaced meta controls but honor explicitly declared business fields", async () => {
+  for (const [field, value] of [
+    ["dryRun", true],
+    ["confirmed", true],
+    ["idempotencyKey", "key"],
+  ] as const) {
+    for (const declared of [false, true]) {
+      const writes: unknown[] = [];
+      const runtime = createRuntime({
+        tools: [
+          defineTool({
+            name: "submit",
+            input: z.object(declared ? { [field]: z.unknown() } : {}),
+            policy: { mode: "write", dryRun: true },
+            run(_, data) {
+              writes.push(data);
+              return { data };
+            },
+          }),
+        ],
+      });
+      const mcp = createHttpMcpHandler({ ...app, runtime, mode: "direct" });
+      try {
+        const [published] = (await list(mcp))!;
+        const validate = new AjvJsonSchemaValidator().getValidator(published!.inputSchema);
+        const input = { [field]: value };
+        const result = await call(mcp, "submit", input);
+        expect(writes).toEqual(declared ? [input] : []);
+        expect(validate(input).valid).toBe(declared);
+        if (declared) expect(result.data).toEqual(input);
+        else expect(result.error?.subtype).toBe("invalid_argument");
+        const valid = { ...(declared ? input : {}), _dryRun: true };
+        expect(validate(valid).valid).toBe(true);
+        expect((await call(mcp, "submit", valid)).meta?.dryRun).toBe(true);
+        expect(writes).toHaveLength(Number(declared));
+      } finally {
+        await mcp.close();
+      }
+    }
+  }
+});
+
+it("read tools preserve open dictionary fields in direct and meta calls", async () => {
+  const runtime = createRuntime({
+    tools: [
+      defineTool({
+        name: "query",
+        input: z.looseObject({}),
+        run: (_, data) => ({ data }),
+      }),
+    ],
+  });
+  for (const mode of ["meta", "direct"] as const) {
+    const mcp = createHttpMcpHandler({ ...app, mode, runtime });
+    try {
+      for (const value of ["label", false, 42]) {
+        const input = { _confirm: value, _idempotencyKey: value, filter: 1 };
+        const result =
+          mode === "direct"
+            ? await call(mcp, "query", input)
+            : await call(mcp, "invoke_tool", { name: "query", input });
+        expect(result.data).toEqual(input);
+      }
+    } finally {
+      await mcp.close();
+    }
+  }
+});
 
 it("direct write controls remain separate from all nonempty subsets of colliding business fields", async () => {
   const fields = ["_dryRun", "_confirm", "_idempotencyKey"];

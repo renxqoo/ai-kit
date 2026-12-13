@@ -60,15 +60,16 @@ export function defineTool<
   Schema extends z.ZodObject ? z.output<Schema> : Record<string, never>,
   Output
 > {
-  if (options.input !== undefined && !isZodObjectSchema(options.input)) {
+  const { input } = options;
+  if (input !== undefined && !isZodObjectSchema(input)) {
     throw new InternalError({
       subtype: "invalid_schema",
       message: `defineTool(${options.name}): input must be a Zod v4 object schema`,
     });
   }
 
-  const inputSchema: JsonSchema = options.input
-    ? (z.toJSONSchema(options.input, { io: "input" }) as JsonSchema)
+  const inputSchema: JsonSchema = input
+    ? (z.toJSONSchema(input, { io: "input" }) as JsonSchema)
     : EMPTY_OBJECT_SCHEMA;
 
   const descriptor = localDescriptor(options, {
@@ -78,9 +79,9 @@ export function defineTool<
 
   return {
     descriptor,
-    schema: options.input,
-    executionLimit: options.executionLimit,
-    run: options.run,
-    dryRunPreview: options.dryRunPreview,
+    schema: input,
+    executionLimit: options.executionLimit?.bind(options),
+    run: options.run.bind(options),
+    dryRunPreview: options.dryRunPreview?.bind(options),
   };
 }

@@ -20,4 +20,14 @@ await server.closed;
 
 Keep stdout available for MCP messages. For HTTP, use `createHttpMcpHandler` with a request-scoped identity and call `close()` during shutdown. See the [remote server example](https://github.com/renxqoo/ai-kit/tree/main/examples/remote-mcp-server).
 
+## Calling tools
+
+Read `tools/list` before invoking a write. Direct calls use the advertised `_dryRun`, `_confirm` and `_idempotencyKey` controls. If a business field collides with a control, the schema gives the business object a wrapper such as `input`. On a flat write, `dryRun`, `confirmed` and `idempotencyKey` are accepted only when declared as business fields. They never act as direct controls.
+
+In meta mode, `invoke_tool` accepts only `name`, `input`, `dryRun`, `confirmed` and `idempotencyKey`. Put business arguments inside `input`. For example, preview a refund with `{"name":"orders.refund","input":{"id":"ord-1001","reason":"duplicate"},"dryRun":true}`.
+
+Use a JSON Schema 2020-12 validator for Zod tuple inputs. For example, import `Ajv2020` from `ajv/dist/2020.js` and call `new Ajv2020().compile(tool.inputSchema)`. The default Ajv provider in MCP SDK 1.32.2 can reject valid tuples by applying `items: false` to every position. In meta mode, the runtime validates the nested business input.
+
+## Binding a service
+
 To bind an existing SDK or RPC client, import `defineService` from `@ai-kit/core/tool-contract`. Declare the operations, their JSON object schemas and policies, then pass one `invoke(operation, input, ctx)` function. The [service guide](https://github.com/renxqoo/ai-kit/blob/main/docs/operations.md) shows how to share these tools across CLI and MCP.

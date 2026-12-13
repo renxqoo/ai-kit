@@ -1,5 +1,5 @@
 import { expect, it } from "bun:test";
-import { createRuntime, createMemoryStore, type AnyLocalTool } from "@ai-kit/core";
+import { createRuntime, createMemoryStore, defineService, type AnyLocalTool } from "@ai-kit/core";
 import * as z from "zod";
 import { forAll } from "../../../core/src/__tests__/pbt.js";
 import { createCli, createGatewayCli, defineTool, type CliApp } from "../index.js";
@@ -17,6 +17,81 @@ async function run(app: CliApp, ...argv: string[]) {
   });
   return { code, out, err };
 }
+
+it("a missing option value never consumes help or confirmation as write data", async () => {
+  const writes: string[][] = [];
+  const app = local(
+    defineTool({
+      name: "save",
+      input: z.object({ label: z.string().optional() }),
+      positionalArgs: ["label"],
+      policy: { mode: "write", confirmation: "required", idempotency: "optional" },
+      run(ctx, input) {
+        writes.push([input.label ?? "", ctx.idempotencyKey ?? ""]);
+        return { data: input };
+      },
+    }),
+  );
+  for (const token of ["-h", "-y", "--help", "--yes"]) {
+    for (const flag of ["--label", "--idempotency-key", "--input", "--input-file"]) {
+      const result = await run(app, "save", "--yes", flag, token, "--json");
+      expect(result.code, flag + " " + token).toBe(2);
+      expect(JSON.parse(result.err).error.subtype).toBe("missing_required");
+      expect(writes).toEqual([]);
+    }
+    expect(
+      (await run(app, "save", "--yes", "--label=" + token, "--idempotency-key=" + token)).code,
+    ).toBe(0);
+    expect((await run(app, "save", "--yes", "--", token)).code).toBe(0);
+    expect(writes.splice(0)).toEqual([
+      [token, token],
+      [token, ""],
+    ]);
+  }
+});
+
+it("P8: repeated flags use each tuple position before the variable tail, like JSON", async () => {
+  const tuple = {
+    type: "array",
+    prefixItems: [{ type: "integer" }, { type: "boolean" }, { type: "string" }],
+    items: { type: "number" },
+  };
+  const app = local(
+    defineTool({
+      name: "typed",
+      input: z.object({
+        args: z.tuple([z.int(), z.boolean(), z.string()]).rest(z.number()).nullable(),
+      }),
+      run: (_, data) => ({ data }),
+    }),
+    ...defineService({
+      operations: [
+        {
+          name: "referenced",
+          policy: { mode: "read" },
+          inputSchema: { $defs: { tuple }, properties: { args: { $ref: "#/$defs/tuple" } } },
+        },
+      ],
+      invoke: (_, data) => ({ data }),
+    }),
+  );
+  await forAll({ runs: 16 }, async (rng, i) => {
+    const args = [
+      rng.int(-50, 50),
+      rng.bool(),
+      "00" + i,
+      ...Array.from({ length: i % 4 }, () => rng.int(1, 20) / 2),
+    ];
+    for (const name of ["typed", "referenced"]) {
+      const flags = args.flatMap((value) => ["--args", String(value)]);
+      const json = await run(app, name, "--json", "--input", JSON.stringify({ args }));
+      expect(JSON.parse(json.out).data).toEqual({ args });
+      const result = await run(app, name, "--json", ...flags);
+      expect(result.code, result.err).toBe(0);
+      expect(JSON.parse(result.out)).toEqual(JSON.parse(json.out));
+    }
+  });
+});
 
 it("a separated false confirmation or ambiguous preview never runs the write handler", async () => {
   let writes = 0;

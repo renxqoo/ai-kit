@@ -181,6 +181,14 @@ export function duplicateArgument(flag: string): ValidationError {
 
 const BOOLEAN_VALUE = /^(?:true|false|0|1)$/i;
 
+function optionValue(flag: string, inline: string | undefined, next: string | undefined): string {
+  if (inline !== undefined) return inline;
+  if (next === undefined || next.startsWith("--") || next === "-h" || next === "-y") {
+    throw missingFlagValue("--" + flag);
+  }
+  return next;
+}
+
 /** Parse tool-specific flags, positional args, WritePolicy flags, or complete JSON document input. */
 export async function parseToolArguments(
   tool: ToolDescriptor,
@@ -272,14 +280,9 @@ export async function parseToolArguments(
       continue;
     }
     if (flag === "idempotency-key" || flag === "input" || flag === "input-file") {
-      const val = inline ?? argv[++i];
-      if (
-        val === undefined ||
-        (!val && flag !== "input") ||
-        (inline === undefined && val.startsWith("--"))
-      ) {
-        throw missingFlagValue("--" + flag);
-      }
+      const val = optionValue(flag, inline, next);
+      if (inline === undefined) i++;
+      if (!val && flag !== "input") throw missingFlagValue("--" + flag);
       if (flag === "idempotency-key") idempotencyKey = val;
       else if (flag === "input") inlineJson = val;
       else inputFile = val;
@@ -337,10 +340,8 @@ export async function parseToolArguments(
       continue;
     }
 
-    const val = inline ?? argv[++i];
-    if (val === undefined || (inline === undefined && val.startsWith("--"))) {
-      throw missingFlagValue(`--${flag}`);
-    }
+    const val = optionValue(flag, inline, next);
+    if (inline === undefined) i++;
     assignCoercedOption(rawOptions, prop.name, val, schema, `--${flag}`);
   }
 
@@ -451,8 +452,13 @@ function assignCoercedOption(
   label: string,
 ): void {
   if (schema.types.length === 1 && schema.types[0] === "array") {
-    const items = inspectFlagSchema({ anyOf: schema.items }, schema.root);
     const list = (target[name] as unknown[] | undefined) ?? [];
+    const anyOf = schema.arrays.map(({ prefixItems, items }) =>
+      Array.isArray(prefixItems) && list.length < prefixItems.length
+        ? prefixItems[list.length]
+        : items,
+    );
+    const items = inspectFlagSchema({ anyOf }, schema.root);
     list.push(coerceForSchema(raw, items, label));
     target[name] = list;
     return;
@@ -541,14 +547,14 @@ interface FlagSchema {
   root: JsonSchema;
   schema: JsonSchema;
   types: string[];
-  items: JsonSchema[];
+  arrays: JsonSchema[];
   nullable: boolean;
 }
 
 /** Keep flag parsing and help on the same union branches, including nested array item schemas. */
 export function inspectFlagSchema(schema: JsonSchema, root: JsonSchema): FlagSchema {
   const types = new Set<string>();
-  const items: JsonSchema[] = [];
+  const arrays: JsonSchema[] = [];
   for (const node of schemasAtValue(root, schema)) {
     for (const type of Array.isArray(node.type) ? node.type : [node.type]) {
       if (typeof type === "string") types.add(type);
@@ -562,10 +568,10 @@ export function inspectFlagSchema(schema: JsonSchema, root: JsonSchema): FlagSch
         }
       }
     }
-    if (isPlainRecord(node.items)) items.push(node.items);
+    if (Array.isArray(node.prefixItems) || node.items !== undefined) arrays.push(node);
   }
   const nullable = types.delete("null");
-  return { root, schema, types: [...types], items, nullable };
+  return { root, schema, types: [...types], arrays, nullable };
 }
 
 export function parseBool(value: string, label: string): boolean {

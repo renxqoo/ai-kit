@@ -132,7 +132,8 @@ export function createDeployments(store: TransactionalStore) {
         env,
         async (tx) => {
           const state = snapshot(tx.read());
-          const existing = key ? state.events.findIndex((event) => event.key === key) : -1;
+          // Older journals stored the untrimmed CLI argument.
+          const existing = key ? state.events.findIndex((event) => event.key?.trim() === key) : -1;
           if (existing >= 0) {
             const event = state.events[existing]!;
             if (event.request !== request) {

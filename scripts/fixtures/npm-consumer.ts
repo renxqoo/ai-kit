@@ -49,6 +49,7 @@ const service = defineService({
   ],
   executionLimit(operation, input) {
     const method: "FindByKey" = operation.method;
+    assert.equal(method, "FindByKey");
     return { timeoutMs: Number(input.timeoutMs ?? 1000) };
   },
   invoke(operation, input) {

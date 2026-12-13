@@ -206,6 +206,28 @@ function assertOptionalString(value: unknown, param: string): string | undefined
   return value;
 }
 
+// The published envelope and the dispatcher must recognize the same fields.
+// Silently dropping a direct-mode _dryRun here would turn a preview into a commit.
+const META_CONTROLS = {
+  dryRun: {
+    type: "boolean",
+    description: "Preview write operations without mutating state",
+  },
+  confirmed: {
+    type: "boolean",
+    description: "Set true only after user explicitly confirms a high-risk write",
+  },
+  idempotencyKey: {
+    type: "string",
+    description: "Caller-owned idempotency key for write operations",
+  },
+};
+const INVOKE_FIELDS = {
+  name: { type: "string", description: "Canonical tool name" },
+  input: { type: "object", description: "Tool arguments matching describe_tool schema" },
+  ...META_CONTROLS,
+};
+
 async function dispatchMetaCall(
   method: string,
   runtime: ToolRuntime,
@@ -226,6 +248,18 @@ async function dispatchMetaCall(
       message: `\`name\` is required for ${method}`,
       details: { param: "name" },
     });
+  }
+  if (invoke) {
+    for (const key of Object.keys(args)) {
+      if (!Object.hasOwn(INVOKE_FIELDS, key)) {
+        throw new ValidationError({
+          subtype: "invalid_argument",
+          message:
+            "Unknown invoke_tool argument. Put business fields in input and use dryRun for previews.",
+          details: { param: key },
+        });
+      }
+    }
   }
   if (invoke && args.input !== undefined && !isPlainRecord(args.input)) {
     throw new ValidationError({
@@ -405,11 +439,17 @@ function directArguments(tool: ToolDescriptor) {
     envelope = "input";
     while (names.has(envelope)) envelope = "_" + envelope;
   }
-  return { envelope, names };
+  // A Zod object may silently strip an unknown dryRun before the commit handler.
+  // Declared business fields keep their meaning. Wrapped calls are already closed.
+  const misplaced =
+    !envelope && policy.mode === "write"
+      ? Object.keys(META_CONTROLS).filter((name) => !names.has(name))
+      : [];
+  return { envelope, names, misplaced };
 }
 
 function descriptorToMcpTool(tool: ToolDescriptor, mcpName: string): McpTool {
-  const { envelope: key } = directArguments(tool);
+  const { envelope: key, misplaced } = directArguments(tool);
   const baseSchema: JsonSchema = key
     ? {
         // A nested schema needs its own resource ID to keep local $refs rooted there.
@@ -425,6 +465,9 @@ function descriptorToMcpTool(tool: ToolDescriptor, mcpName: string): McpTool {
     : {};
 
   if (tool.policy.mode === "write") {
+    if (baseSchema.additionalProperties !== false) {
+      for (const field of misplaced) props[field] = false;
+    }
     if (tool.policy.dryRun) {
       props._dryRun = { type: "boolean", description: "Preview without mutating state" };
     }
@@ -500,22 +543,8 @@ function buildMetaTools(totalCount: number): McpTool[] {
         "Invoke any enabled tool by canonical name with validated JSON input and write-safety controls.",
       inputSchema: {
         type: "object",
-        properties: {
-          name: { type: "string", description: "Canonical tool name" },
-          input: { type: "object", description: "Tool arguments matching describe_tool schema" },
-          dryRun: {
-            type: "boolean",
-            description: "Preview write operations without mutating state",
-          },
-          confirmed: {
-            type: "boolean",
-            description: "Set true only after user explicitly confirms a high-risk write",
-          },
-          idempotencyKey: {
-            type: "string",
-            description: "Caller-owned idempotency key for write operations",
-          },
-        },
+        properties: INVOKE_FIELDS,
+        additionalProperties: false,
         required: ["name"],
       },
       annotations: { readOnlyHint: false, openWorldHint: true },
@@ -532,14 +561,22 @@ function extractControlArgs(
   confirmed: boolean;
   idempotencyKey?: string;
 } {
-  const { envelope, names } = directArguments(descriptor);
+  const { envelope, names, misplaced } = directArguments(descriptor);
   let cleanInput: Record<string, unknown> = Object.create(null);
   let dryRun = false;
   let confirmed = false;
   let idempotencyKey: string | undefined;
 
   for (const [key, value] of Object.entries(raw)) {
-    if (!envelope && names.has(key)) {
+    if (misplaced.includes(key)) {
+      throw new ValidationError({
+        subtype: "invalid_argument",
+        message:
+          "Use the direct write controls advertised by tools/list, such as _dryRun for previews.",
+        details: { param: key },
+      });
+    }
+    if (!envelope && (names.has(key) || (descriptor.policy.mode === "read" && key !== "_dryRun"))) {
       cleanInput[key] = value;
     } else if (key === "_dryRun") {
       dryRun = assertOptionalBoolean(value, "_dryRun");
