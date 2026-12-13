@@ -488,3 +488,26 @@ it("R7/R12: gateway previews omit the idempotency header and REST previews issue
     expect(calls).toHaveLength(3);
   });
 });
+
+it("an HTTP catalog supplies gateway defaults while explicit invocation settings win", async () => {
+  await forAll({ runs: 12 }, async (rng, i) => {
+    const gateway = baseUrl + "/v" + i;
+    const calls: string[] = [];
+    const transport = (label: string) => async (url: string | URL | Request) => {
+      calls.push(label + " " + url);
+      return Response.json(
+        String(url).endsWith("/v1/tools") ? { tools: [{ name: "ping" }] } : { data: { ok: true } },
+      );
+    };
+    const override = rng.bool();
+    const runtime = createRuntime({
+      catalog: createHttpCatalog({ baseUrl: gateway + "/", fetch: transport("catalog") }),
+      ...(override ? { baseUrl, fetch: transport("runtime") } : {}),
+    });
+    expect(await runtime.invoke({ tool: "ping" })).toMatchObject({ ok: true, data: { ok: true } });
+    expect(calls).toEqual([
+      "catalog " + gateway + "/v1/tools",
+      (override ? "runtime " + baseUrl : "catalog " + gateway) + "/v1/tools/ping/invoke",
+    ]);
+  });
+});

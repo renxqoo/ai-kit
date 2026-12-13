@@ -1,4 +1,5 @@
 import type { AiKitError } from "../errors/index.js";
+import type { FetchLike } from "../http/client.js";
 import type { AuthIdentity, ToolDescriptor } from "../tool/types.js";
 
 export interface CatalogSnapshot {
@@ -20,6 +21,8 @@ export interface CatalogQueryOptions {
 
 /** Authoritative or cached provider of tools available to a given authenticated identity. */
 export interface CatalogProvider {
+  /** Optional defaults for invoking tools on the same gateway as the catalog. */
+  readonly gateway?: { readonly baseUrl: string; readonly fetch?: FetchLike };
   list(auth: AuthIdentity | null, options?: CatalogQueryOptions): Promise<CatalogSnapshot>;
   get(
     name: string,

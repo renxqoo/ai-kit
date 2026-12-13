@@ -37,6 +37,9 @@ Never guess tool names or parameter shapes — tools may vary by account and cha
 # List or search tools available to the current account
 <bin> tools [keywords] --json
 
+# Get matching schemas, policies and examples in the same call
+<bin> tools [keywords] --verbose --json
+
 # Force refresh from the gateway if permissions or tools just changed
 <bin> tools --refresh --json
 
@@ -51,6 +54,8 @@ Tools accept either space-separated (`<bin> orders list`) or dot-separated (`<bi
 The first word `auth`, `tools`, `describe` or `mcp` selects a built-in. Use `<bin> tools.list --json` for a conflicting prefix or `<bin> --tool tools --json` for a tool named exactly `tools`. A leading `--tool` takes the full canonical name and treats subsequent words as arguments.
 
 - **Simple queries**: pass typed flags (`--status paid --limit 20 --json`).
+- **Unambiguous input**. Supply each scalar once. Repeat array flags for multiple items. Use `--flag=false` for explicit booleans and `--` before literal positional words.
+- **Pagination**. For read tools with a string `nextToken`, paginated arrays and no business `--all` flag, use `--all=N` to collect 1 to 100 pages. Bare `--all` means up to 50 pages. If the result is incomplete, keep the same filters and pass the returned cursor as `--next-token`.
 - **Complex or nested payloads**: pass one complete JSON object via `--input '<json>'`, `--input-file <path>`, or piped stdin (never mix business flags with JSON document input).
 - **Local filtering/sorting**: pipe stdout JSON directly into `jq`.
 

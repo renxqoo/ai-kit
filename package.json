@@ -7,6 +7,7 @@
     "examples/*"
   ],
   "scripts": {
+    "demo": "bun examples/full-e2e-demo/src/demo.ts",
     "verify": "bun check && bun lint && bun fmt --check && bun test",
     "fmt:check": "bun fmt --check"
   },

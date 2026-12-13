@@ -28,10 +28,7 @@ const catalog = createHttpCatalog({
   ttlMs: 30_000,
 });
 
-const runtime = createRuntime({
-  baseUrl: gatewayUrl,
-  catalog,
-});
+const runtime = createRuntime({ catalog });
 
 const mcp = createHttpMcpHandler({
   name: process.env.AI_KIT_APP_NAME ?? "company-mcp",

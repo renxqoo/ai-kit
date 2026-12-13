@@ -4,8 +4,6 @@
   "type": "module",
   "dependencies": {
     "@ai-kit/cli": "workspace:*",
-    "@ai-kit/core": "workspace:*",
-    "@ai-kit/mcp": "workspace:*",
     "zod": "^4.0.0"
   }
 }

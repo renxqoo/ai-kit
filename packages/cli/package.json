@@ -7,7 +7,8 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@ai-kit/core": "workspace:*"
+    "@ai-kit/core": "workspace:*",
+    "@ai-kit/mcp": "workspace:*"
   },
   "devDependencies": {
     "zod": "^4.0.0"

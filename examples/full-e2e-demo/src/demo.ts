@@ -79,10 +79,7 @@ export async function runFullE2eDemo(options?: { silent?: boolean }): Promise<vo
     cache: createLruCacheStore(128),
     ttlMs: 60_000,
   });
-  const remoteRuntime = createRuntime({
-    baseUrl: gateway.baseUrl,
-    catalog: remoteCatalog,
-  });
+  const remoteRuntime = createRuntime({ catalog: remoteCatalog });
   const mcpResource = "https://mcp.acme.local/mcp";
   const remoteMcp = createHttpMcpHandler({
     name: "acme-remote-mcp",
@@ -210,6 +207,11 @@ export async function runFullE2eDemo(options?: { silent?: boolean }): Promise<vo
     assert(ordersListRes.exitCode === 0, `orders list failed: ${ordersListRes.stderr}`);
     const paidOrders = ordersListRes.json.data as Array<{ id: string; status: string }>;
     assert(paidOrders.length === 2, `Expected 2 paid orders, got ${paidOrders.length}`);
+    const pages = await execCli(["orders", "list", "--status", "paid", "--limit", "1", "--all"]);
+    assert(
+      pages.exitCode === 0 && JSON.stringify(pages.json.data) === JSON.stringify(paidOrders),
+      "Paging changed filtered results",
+    );
     log("Step 4: 获取业务内容（文章列表 + REST 文档详情 + 已支付订单）", {
       docs: docsItems.map((d) => `${d.id}: ${d.title}`),
       docDetailTitle: docDetail.title,

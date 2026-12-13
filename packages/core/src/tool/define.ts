@@ -16,7 +16,8 @@ export interface DefineToolOptions<
 > {
   name: string;
   group?: string;
-  description: string;
+  /** Defaults to the canonical name. */
+  description?: string;
   input?: Schema;
   positionalArgs?: Schema extends z.ZodObject
     ? readonly Extract<keyof z.input<Schema>, string>[]
@@ -96,7 +97,7 @@ export function defineTool<
   const descriptor: ToolDescriptor = Object.freeze({
     name: options.name,
     ...(group ? { group } : {}),
-    description: options.description,
+    description: options.description ?? options.name,
     inputSchema,
     policy,
     source: "local" as const,

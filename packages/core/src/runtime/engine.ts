@@ -58,7 +58,9 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
     localMap.set(tool.descriptor.name, tool);
   }
 
-  const baseOrigin = parseOrigin(options.baseUrl);
+  const gateway = options.catalog?.gateway;
+  const baseUrl = options.baseUrl ?? gateway?.baseUrl;
+  const baseOrigin = parseOrigin(baseUrl);
   const catalog = buildCatalog(localMap, options.catalog);
   const invoker = options.invoker ?? createGatewayInvoker();
   const plugins = [...(options.plugins ?? [])];
@@ -337,11 +339,11 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
           authIdentity = currentAuth;
           const eventForAttempt = makeHookEvent(currentAuth);
           const http = createAttemptHttpClient({
-            baseUrl: options.baseUrl,
+            baseUrl,
             baseOrigin,
             timeoutMs: options.timeoutMs,
             maxResponseBytes: options.maxResponseBytes,
-            fetchImpl: options.fetch,
+            fetchImpl: options.fetch ?? gateway?.fetch,
             descriptor: descriptor!,
             auth: currentAuth,
             idempotencyKey: request.idempotencyKey,
@@ -642,6 +644,7 @@ function buildCatalog(
   }
 
   return {
+    gateway: remoteCatalog.gateway,
     async list(auth, opts) {
       const remote = await remoteCatalog.list(auth, opts);
       if (localDescriptors.length === 0) return remote;

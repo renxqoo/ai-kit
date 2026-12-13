@@ -8,6 +8,7 @@ import {
   type JsonSchema,
   type ToolDescriptor,
 } from "@ai-kit/core/tool-contract";
+import { closest } from "./suggest.js";
 
 const MAX_INPUT_FILE_BYTES = 1024 * 1024;
 const NEGATIVE_NUMBER = /^-\d+(?:\.\d+)?$/;
@@ -36,6 +37,8 @@ export interface ParsedToolInvocation {
   confirmed: boolean;
   idempotencyKey?: string;
   help: boolean;
+  /** Present only for an explicit, bounded --all request. */
+  pageLimit?: number;
 }
 
 /** Extract global framework flags (`--json`, `--no-json`, leading `-h`/`--help`/`-v`/`--version`). */
@@ -118,7 +121,8 @@ export function matchToolRoute(
 }
 
 /** Only unconditional declarations can make a flag required across all variants. */
-export function toolFields(root: JsonSchema) {
+export function toolFields(tool: ToolDescriptor) {
+  const root = tool.inputSchema;
   const properties: Record<string, unknown> = Object.create(null);
   const required = new Set<string>();
   for (const node of schemasAtValue(root, root, false)) {
@@ -132,11 +136,19 @@ export function toolFields(root: JsonSchema) {
         : schema;
     }
   }
-  return { properties, required };
+  const flags = toolFlagBindings(properties);
+  const cursor = properties.nextToken;
+  const canPage =
+    tool.policy.mode === "read" &&
+    !Object.hasOwn(properties, "all") &&
+    !flags.has("all") &&
+    isPlainRecord(cursor) &&
+    inspectFlagSchema(cursor, root).types.includes("string");
+  return { properties, required, flags, canPage };
 }
 
 /** Exact property names win. A generated alias must identify just one field, in any schema order. */
-export function toolFlagBindings(properties: Record<string, unknown>) {
+function toolFlagBindings(properties: Record<string, unknown>) {
   const flags = new Map<string, { name: string; schema: JsonSchema } | null>();
   for (const [name, schema] of Object.entries(properties)) {
     if (!isPlainRecord(schema) || !name || name.includes("=") || FRAMEWORK_FLAGS.has(name))
@@ -152,6 +164,23 @@ export function toolFlagBindings(properties: Record<string, unknown>) {
   return flags;
 }
 
+export function fieldLabel(key: string, flags: ReturnType<typeof toolFlagBindings>): string {
+  const alias = toKebabCase(key);
+  if (flags.get(alias)?.name === key) return "--" + alias;
+  return flags.get(key)?.name === key ? "--" + key : key + " (via --input)";
+}
+
+export function duplicateArgument(flag: string): ValidationError {
+  return new ValidationError({
+    subtype: "duplicate_argument",
+    message: `Multiple values for ${flag}`,
+    hint: "Supply each field once, either by name or by position",
+    details: { param: flag },
+  });
+}
+
+const BOOLEAN_VALUE = /^(?:true|false|0|1)$/i;
+
 /** Parse tool-specific flags, positional args, WritePolicy flags, or complete JSON document input. */
 export async function parseToolArguments(
   tool: ToolDescriptor,
@@ -165,9 +194,10 @@ export async function parseToolArguments(
   let inlineJson: string | undefined;
   let inputFile: string | undefined;
   let help = false;
+  let pageLimit: number | undefined;
+  const controls = new Set<string>();
 
-  const { properties } = toolFields(tool.inputSchema);
-  const flagToProp = toolFlagBindings(properties);
+  const { properties, flags: flagToProp, canPage } = toolFields(tool);
 
   const rawOptions: Record<string, unknown> = Object.create(null);
   const positionals: string[] = [];
@@ -183,11 +213,7 @@ export async function parseToolArguments(
       help = true;
       continue;
     }
-    if (onlyPositionals || !token.startsWith("--")) {
-      if (!onlyPositionals && token === "-y") {
-        confirmed = true;
-        continue;
-      }
+    if (onlyPositionals || (!token.startsWith("--") && token !== "-y")) {
       if (
         !onlyPositionals &&
         token.startsWith("-") &&
@@ -206,39 +232,57 @@ export async function parseToolArguments(
     }
 
     const eq = token.indexOf("=");
-    const flag = token.slice(2, eq < 0 ? undefined : eq);
+    const flag = token === "-y" ? "yes" : token.slice(2, eq < 0 ? undefined : eq);
     const inline = eq < 0 ? undefined : token.slice(eq + 1);
-
-    if (flag === "dry-run") {
-      dryRun = inline === undefined ? true : parseBool(inline, "--dry-run");
-      continue;
+    const next = argv[i + 1];
+    const paging = flag === "all" && canPage;
+    if (FRAMEWORK_FLAGS.has(flag) || paging) {
+      if (controls.has(flag)) throw duplicateArgument("--" + flag);
+      controls.add(flag);
     }
-    if (flag === "yes") {
-      confirmed = inline === undefined ? true : parseBool(inline, "--yes");
-      continue;
-    }
-    if (flag === "idempotency-key") {
-      const val = inline ?? argv[++i];
-      if (!val || (inline === undefined && val.startsWith("--"))) {
-        throw missingFlagValue("--idempotency-key");
+    if (paging) {
+      if (inline !== undefined && (!/^[1-9]\d*$/.test(inline) || Number(inline) > 100)) {
+        throw new ValidationError({
+          subtype: "invalid_argument",
+          message: "Use --all or --all=<pages> with 1 to 100 pages",
+        });
       }
-      idempotencyKey = val;
+      pageLimit = inline === undefined ? 50 : Number(inline);
       continue;
     }
-    if (flag === "input") {
-      const val = inline ?? argv[++i];
-      if (val === undefined || (inline === undefined && val.startsWith("--"))) {
-        throw missingFlagValue("--input");
+    if (flag === "dry-run" || flag === "yes") {
+      const word = next?.trim().toLowerCase();
+      const spaced =
+        inline === undefined &&
+        word !== undefined &&
+        (BOOLEAN_VALUE.test(word) || word === "off" || word === "no");
+      if (spaced) i++;
+      const value = spaced ? word : inline;
+      // Never turn a formerly bare preview into a real write by consuming a positional.
+      if (spaced && flag === "dry-run" && value !== "true" && value !== "1") {
+        throw new ValidationError({
+          subtype: "invalid_boolean",
+          message:
+            "Ambiguous --dry-run value. Use --dry-run -- <value> to preview a literal argument or omit --dry-run to execute.",
+        });
       }
-      inlineJson = val;
+      const enabled = value === undefined || parseBool(value, "--" + flag);
+      if (flag === "yes") confirmed = enabled;
+      else dryRun = enabled;
       continue;
     }
-    if (flag === "input-file") {
+    if (flag === "idempotency-key" || flag === "input" || flag === "input-file") {
       const val = inline ?? argv[++i];
-      if (!val || (inline === undefined && val.startsWith("--"))) {
-        throw missingFlagValue("--input-file");
+      if (
+        val === undefined ||
+        (!val && flag !== "input") ||
+        (inline === undefined && val.startsWith("--"))
+      ) {
+        throw missingFlagValue("--" + flag);
       }
-      inputFile = val;
+      if (flag === "idempotency-key") idempotencyKey = val;
+      else if (flag === "input") inlineJson = val;
+      else inputFile = val;
       continue;
     }
 
@@ -248,6 +292,7 @@ export async function parseToolArguments(
         positive &&
         inspectFlagSchema(positive.schema, tool.inputSchema).types.includes("boolean")
       ) {
+        if (Object.hasOwn(rawOptions, positive.name)) throw duplicateArgument("--" + flag.slice(3));
         rawOptions[positive.name] = false;
         continue;
       }
@@ -255,23 +300,40 @@ export async function parseToolArguments(
 
     const prop = flagToProp.get(flag);
     if (!prop) {
+      const suggestion = closest(
+        flag,
+        [...flagToProp]
+          .filter(([, prop]) => prop)
+          .map(([name]) => name)
+          .concat([...FRAMEWORK_FLAGS]),
+      );
       throw new ValidationError({
         subtype: "unknown_argument",
         message: `Unknown flag --${flag} for tool "${tool.name}"`,
-        hint: `Run with --help or describe ${tool.name} to inspect valid parameters`,
+        hint: suggestion
+          ? `Did you mean --${suggestion}?`
+          : `Run with --help or describe ${tool.name} to inspect valid parameters`,
         details: { param: `--${flag}` },
       });
     }
 
     const schema = inspectFlagSchema(prop.schema, tool.inputSchema);
-    const next = argv[i + 1];
+    if (
+      Object.hasOwn(rawOptions, prop.name) &&
+      !(schema.types.length === 1 && schema.types[0] === "array")
+    ) {
+      throw duplicateArgument(fieldLabel(prop.name, flagToProp));
+    }
     const hasValue = next !== undefined && (!next.startsWith("-") || NEGATIVE_NUMBER.test(next));
     if (
       inline === undefined &&
       schema.types.includes("boolean") &&
       (schema.types.length === 1 || !hasValue)
     ) {
-      rawOptions[prop.name] = true;
+      rawOptions[prop.name] =
+        next !== undefined && BOOLEAN_VALUE.test(next)
+          ? parseBool(argv[++i]!.toLowerCase(), "--" + flag)
+          : true;
       continue;
     }
 
@@ -304,6 +366,13 @@ export async function parseToolArguments(
     if (piped) jsonSource = piped;
   }
 
+  const controlsParsed = {
+    dryRun,
+    confirmed,
+    idempotencyKey,
+    help: false,
+    ...(pageLimit ? { pageLimit } : {}),
+  };
   if (jsonSource !== undefined) {
     if (hasBusinessFlags) {
       throw new ValidationError({
@@ -318,18 +387,20 @@ export async function parseToolArguments(
         message: "Tool JSON input must be a JSON object",
       });
     }
-    return { input: parsed, dryRun, confirmed, idempotencyKey, help: false };
+    return { input: parsed, ...controlsParsed };
   }
 
   const posFields = tool.positionalArgs ?? [];
   if (positionals.length > posFields.length) {
     throw new ValidationError({
       subtype: "unexpected_positional",
-      message: `Unexpected positional argument(s): ${positionals.slice(posFields.length).join(" ")}`,
+      message: `Expected at most ${posFields.length} positional argument(s), received ${positionals.length}`,
     });
   }
   for (let i = 0; i < positionals.length; i++) {
     const fieldName = posFields[i]!;
+    if (Object.hasOwn(rawOptions, fieldName))
+      throw duplicateArgument(fieldLabel(fieldName, flagToProp));
     const propSchema = isPlainRecord(properties[fieldName]) ? properties[fieldName] : {};
     assignCoercedOption(
       rawOptions,
@@ -340,7 +411,7 @@ export async function parseToolArguments(
     );
   }
 
-  return { input: rawOptions, dryRun, confirmed, idempotencyKey, help: false };
+  return { input: rawOptions, ...controlsParsed };
 }
 
 function readBoundedInputFile(path: string): string {
@@ -520,4 +591,13 @@ export function toKebabCase(name: string): string {
     .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
     .replace(/_/g, "-")
     .toLowerCase();
+}
+
+export function assertNoExtraArgs(rest: readonly string[], cmdLabel: string): void {
+  if (rest.length > 0) {
+    throw new ValidationError({
+      subtype: "unexpected_argument",
+      message: `Unexpected argument "${rest[0]}" for "${cmdLabel}"`,
+    });
+  }
 }

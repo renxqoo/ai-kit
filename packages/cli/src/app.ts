@@ -1,4 +1,4 @@
-import { assertSafeOAuthUrl, type OAuthGrantFlow } from "@ai-kit/core/auth";
+import { handleAuth } from "./auth.js";
 import { selectFromCatalog } from "@ai-kit/core/catalog";
 import {
   ApiError,
@@ -13,28 +13,29 @@ import {
   type ToolDescriptor,
   type ToolMeta,
 } from "@ai-kit/core/tool-contract";
-import { matchToolRoute, parseBool, parseGlobalFlags, parseToolArguments } from "./argv.js";
+import {
+  assertNoExtraArgs,
+  matchToolRoute,
+  parseGlobalFlags,
+  parseToolArguments,
+  toolCommand,
+} from "./argv.js";
+import { invokeCli } from "./pagination.js";
+import { suggestCommand } from "./suggest.js";
 import {
   renderAppHelp,
   renderGroupHelp,
   renderHumanData,
   renderHumanError,
+  renderPage,
   renderJsonError,
   renderJsonSuccess,
   renderToolHelp,
 } from "./render.js";
-import type { CliApp, CliIo, CreateCliOptions } from "./types.js";
+import type { ConfiguredCli, CliIo, CreateCliOptions } from "./types.js";
 
 const MAX_STDIN_BYTES = 1024 * 1024;
 const MAX_TIMEOUT_MS = 2_147_483_647;
-const AUTH_SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
-  login:
-    "login [--scope <scope>] [--port <n>] [--flow authorization_code|device|client_credentials] [--no-wait] [--device-code <code>]",
-  status: "status",
-  logout: "logout",
-  register:
-    "register [--token <initialAccessToken>] [--name <clientName>] [--flow <flow>] [--redirect-uri <uri>]",
-};
 
 async function readBoundedStdin(): Promise<string> {
   const reader = Bun.stdin.stream().getReader();
@@ -81,7 +82,9 @@ function defaultCliIo(): CliIo {
 }
 
 /** Create a thin, zero-hardcoding CLI adapter around an `@ai-kit/core` runtime. */
-export function createCli(options: CreateCliOptions): CliApp {
+export function createCliApp(
+  options: Omit<CreateCliOptions, "tools"> & { version: string },
+): ConfiguredCli {
   const defaultFormat = options.defaultFormat ?? "auto";
 
   function isHuman(flag: "json" | "human" | undefined, io: CliIo): boolean {
@@ -95,151 +98,26 @@ export function createCli(options: CreateCliOptions): CliApp {
   function writeSuccess(
     io: CliIo,
     human: boolean,
-    source: string,
+    source: string | ToolDescriptor,
     data: StructuredData,
     meta?: ToolMeta,
+    pageLimit?: number,
   ): number {
-    if (human) {
-      const custom = options.humanFormatters?.[source];
-      io.stdout.write(custom ? `${custom(data, meta)}\n` : renderHumanData(data));
+    const name = typeof source === "string" ? source : source.name;
+    const custom = options.humanFormatters?.[name];
+    if (!human) {
+      io.stdout.write(renderJsonSuccess(name, data, meta));
+    } else if (custom) {
+      io.stdout.write(`${custom(data, meta)}\n`);
     } else {
-      io.stdout.write(renderJsonSuccess(source, data, meta));
+      const preview = meta?.dryRun ? "Dry run — preview only\n" : "";
+      const page =
+        typeof source !== "string" && meta?.pagination
+          ? renderPage(source, meta, pageLimit, Array.isArray(data) ? data.length : undefined)
+          : "";
+      io.stdout.write(preview + renderHumanData(data) + page);
     }
     return 0;
-  }
-
-  async function handleAuth(
-    args: readonly string[],
-    io: CliIo,
-    human: boolean,
-    interactiveRun: boolean,
-    signal?: AbortSignal,
-  ): Promise<number> {
-    const auth = options.authManager;
-    if (!auth) {
-      throw new ValidationError({
-        subtype: "auth_not_configured",
-        message: `CLI "${options.name}" does not have OAuth 2.1 authentication configured`,
-      });
-    }
-
-    const [sub, ...rest] = args;
-    if (!sub || sub === "-h" || sub === "--help") {
-      io.stdout.write(
-        `Usage: ${options.name} auth <login|status|logout|register>\n` +
-          `  ${AUTH_SUBCOMMAND_USAGE.login}\n` +
-          `  ${AUTH_SUBCOMMAND_USAGE.status}\n` +
-          `  ${AUTH_SUBCOMMAND_USAGE.logout}\n` +
-          `  ${AUTH_SUBCOMMAND_USAGE.register}\n`,
-      );
-      return 0;
-    }
-
-    if (!Object.hasOwn(AUTH_SUBCOMMAND_USAGE, sub)) {
-      throw new ValidationError({
-        subtype: "unknown_command",
-        message: `Unknown auth subcommand "${sub}"`,
-        hint: `Run \`${options.name} auth --help\` for available auth commands`,
-      });
-    }
-
-    if (rest.includes("-h") || rest.includes("--help")) {
-      io.stdout.write(`Usage: ${options.name} auth ${AUTH_SUBCOMMAND_USAGE[sub]}\n`);
-      return 0;
-    }
-
-    if (sub === "status") {
-      assertNoExtraArgs(rest, `${options.name} auth status`);
-      const st = await auth.status();
-      return writeSuccess(
-        io,
-        human,
-        `${options.name}.auth.status`,
-        st as unknown as StructuredData,
-      );
-    }
-
-    if (sub === "logout") {
-      assertNoExtraArgs(rest, `${options.name} auth logout`);
-      const result = await auth.logout(signal);
-      return writeSuccess(io, human, `${options.name}.auth.logout`, result);
-    }
-
-    if (sub === "register") {
-      const parsed = parseSimpleFlags(rest, ["token", "name", "flow", "redirect-uri"]);
-      const flow = parseFlowArg(parsed.flow);
-      const client = await auth.register({
-        initialAccessToken: parsed.token,
-        clientName: parsed.name,
-        flow,
-        redirectUris: parsed["redirect-uri"] ? [parsed["redirect-uri"]] : undefined,
-        signal,
-      });
-      return writeSuccess(io, human, `${options.name}.auth.register`, {
-        registered: true,
-        clientId: client.clientId,
-      });
-    }
-
-    // sub === "login"
-    const parsed = parseSimpleFlags(rest, ["flow", "scope", "device-code", "port"], ["no-wait"]);
-    const flow = parseFlowArg(parsed.flow);
-    const noWait =
-      parsed["no-wait"] !== undefined ? parseBool(parsed["no-wait"], "--no-wait") : false;
-    const callbackPort = parsed.port !== undefined ? parsePortArg(parsed.port) : undefined;
-
-    const browserOpener =
-      typeof options.openBrowser === "function"
-        ? options.openBrowser
-        : options.openBrowser !== false &&
-            interactiveRun &&
-            Boolean(io.stdout.isTTY) &&
-            !process.env.CI &&
-            !process.env.SSH_CONNECTION
-          ? openSystemBrowser
-          : undefined;
-
-    const res = await auth.login({
-      flow,
-      scope: parsed.scope,
-      noWait,
-      deviceCode: parsed["device-code"],
-      callbackPort,
-      signal,
-      ...(browserOpener ? { openBrowser: browserOpener } : {}),
-      // Always emit interactive login guidance to stderr (never stdout) so `--json` never hangs silently.
-      onDevicePrompt(info) {
-        const url = info.verification_uri_complete ?? info.verification_uri;
-        io.stderr.write(
-          `Open ${url} and enter code: ${info.user_code}\nWaiting for authorization...\n`,
-        );
-      },
-      onBrowserUrl(url) {
-        io.stderr.write(
-          `Open this URL in your browser to log in:\n  ${url}\nWaiting for authorization...\n`,
-        );
-      },
-    });
-    if (res.status === "pending_device_authorization") {
-      if (human) {
-        io.stderr.write(
-          `Complete authorization at ${res.device.verification_uri_complete ?? res.device.verification_uri} (code: ${res.device.user_code}).\n` +
-            `Then run: ${options.name} auth login --device-code ${res.device.device_code}\n`,
-        );
-      }
-      return writeSuccess(
-        io,
-        human,
-        `${options.name}.auth.login`,
-        res.device as unknown as StructuredData,
-      );
-    }
-    return writeSuccess(io, human, `${options.name}.auth.login`, {
-      authenticated: true,
-      flow: res.flow,
-      subject: res.identity.subject,
-      ...(res.identity.name ? { name: res.identity.name } : {}),
-    });
   }
 
   async function loadToolsForHelp(signal?: AbortSignal): Promise<{
@@ -273,6 +151,8 @@ export function createCli(options: CreateCliOptions): CliApp {
     const interactiveRun = customIo === undefined;
     const io = customIo ?? defaultCliIo();
     let human = isHuman(undefined, io);
+    let selected: ToolDescriptor | undefined;
+    let input: Record<string, unknown> | undefined;
 
     try {
       const global = parseGlobalFlags(argv);
@@ -318,7 +198,9 @@ export function createCli(options: CreateCliOptions): CliApp {
       const [first, ...rest] = global.rest;
 
       if (first === "auth") {
-        return await handleAuth(rest, io, human, interactiveRun, signal);
+        const data = await handleAuth(options, rest, io, human, interactiveRun, signal);
+        if (data === undefined) return 0;
+        return writeSuccess(io, human, `${options.name}.auth.${rest[0]}`, data);
       }
 
       if (first === "mcp") {
@@ -339,14 +221,16 @@ export function createCli(options: CreateCliOptions): CliApp {
 
       if (first === "tools" || first === "describe") {
         if (rest.includes("-h") || rest.includes("--help")) {
-          const usage = first === "tools" ? "tools [query]" : "describe <tool-name>";
+          const usage = first === "tools" ? "tools [query] [--verbose]" : "describe <tool-name>";
           io.stdout.write(`Usage: ${options.name} ${usage} [--refresh]\n`);
           return 0;
         }
         let refresh = false;
+        let verbose = false;
         const terms: string[] = [];
         for (const token of rest) {
           if (token === "--refresh") refresh = true;
+          else if (first === "tools" && token === "--verbose") verbose = true;
           else if (token.startsWith("-")) {
             throw new ValidationError({
               subtype: "unknown_argument",
@@ -360,13 +244,21 @@ export function createCli(options: CreateCliOptions): CliApp {
           const query = terms.join(" ").trim();
           // The account catalog must report a missing login, even if local commands exist.
           const listed = await options.runtime.listTools(undefined, { refresh, signal });
-          const summary = summarizeTools(
-            query ? filterToolsByQuery(listed.tools, query) : listed.tools,
+          const matches = query ? filterToolsByQuery(listed.tools, query) : listed.tools;
+          if (human && verbose && matches.length) {
+            io.stdout.write(matches.map((tool) => renderToolHelp(options.name, tool)).join("\n"));
+            return 0;
+          }
+          return writeSuccess(
+            io,
+            human,
+            `${options.name}.tools`,
+            verbose ? matches : summarizeTools(matches),
+            {
+              count: matches.length,
+              catalogVersion: listed.version,
+            },
           );
-          return writeSuccess(io, human, `${options.name}.tools`, summary, {
-            count: summary.length,
-            catalogVersion: listed.version,
-          });
         }
         const target = terms.join(".");
         if (!target) {
@@ -398,10 +290,16 @@ export function createCli(options: CreateCliOptions): CliApp {
         (tools) => matchToolRoute(global.rest, tools) ?? matchGroupHelp(global.rest, tools),
       );
       if (!matched) {
+        const suggestion = suggestCommand(
+          global.rest,
+          listed.tools.map((t) => t.name),
+        );
         throw new ValidationError({
           subtype: "unknown_command",
-          message: `Unknown command or tool "${first === "--tool" ? rest[0] : first}"`,
-          hint: `Run \`${options.name} tools\` or \`${options.name} --help\` to inspect available commands`,
+          message: "Unknown command or tool",
+          hint: suggestion
+            ? `Did you mean \`${options.name} ${toolCommand(suggestion)}\`? Run it with --help to inspect parameters.`
+            : `Run \`${options.name} tools\` or \`${options.name} --help\` to inspect available commands`,
         });
       }
       const catalogVersion = listed.version;
@@ -418,6 +316,7 @@ export function createCli(options: CreateCliOptions): CliApp {
         return 0;
       }
 
+      selected = matched.tool;
       const parsed = await parseToolArguments(
         matched.tool,
         matched.remaining,
@@ -430,28 +329,31 @@ export function createCli(options: CreateCliOptions): CliApp {
         return 0;
       }
 
-      const result = await options.runtime.invoke({
-        tool: matched.tool.name,
-        descriptor: matched.tool,
-        catalogVersion,
-        offlineError: listed.offlineError,
-        input: parsed.input,
-        channel: "cli",
-        dryRun: parsed.dryRun,
-        confirmed: parsed.confirmed,
-        idempotencyKey: parsed.idempotencyKey,
-        signal,
-      });
-
-      if (!result.ok) {
-        io.stderr.write(human ? renderHumanError(result.error) : renderJsonError(result.error));
-        return exitCodeOf(result.error.category);
-      }
-
-      return writeSuccess(io, human, result.tool, result.data, result.meta);
+      input = parsed.input;
+      const result = await invokeCli(
+        options.runtime,
+        {
+          tool: matched.tool.name,
+          descriptor: matched.tool,
+          catalogVersion,
+          offlineError: listed.offlineError,
+          input,
+          channel: "cli",
+          dryRun: parsed.dryRun,
+          confirmed: parsed.confirmed,
+          idempotencyKey: parsed.idempotencyKey,
+          signal,
+        },
+        parsed.pageLimit,
+      );
+      return writeSuccess(io, human, selected, result.data, result.meta, parsed.pageLimit);
     } catch (rawError) {
       const error = toAiKitError(rawError);
-      io.stderr.write(human ? renderHumanError(error) : renderJsonError(error));
+      io.stderr.write(
+        human
+          ? renderHumanError(error, options.name, selected, Boolean(options.authManager), input)
+          : renderJsonError(error),
+      );
       return exitCodeOf(error.category);
     }
   }
@@ -459,6 +361,7 @@ export function createCli(options: CreateCliOptions): CliApp {
   return {
     name: options.name,
     version: options.version,
+    runtime: options.runtime,
     execute,
     async run(argv = process.argv.slice(2)) {
       const ac = new AbortController();
@@ -503,123 +406,4 @@ function matchGroupHelp(
     (t) => t.name.startsWith(`${prefixDot}.`) || (prefix.length === 1 && t.group === prefixDot),
   );
   return matched.length > 0 ? { prefix, tools: matched, explicitHelp: trailing.length > 0 } : null;
-}
-
-function assertNoExtraArgs(rest: readonly string[], cmdLabel: string): void {
-  if (rest.length > 0) {
-    throw new ValidationError({
-      subtype: "unexpected_argument",
-      message: `Unexpected argument "${rest[0]}" for "${cmdLabel}"`,
-    });
-  }
-}
-
-function parseFlowArg(flow: string | undefined): OAuthGrantFlow | undefined {
-  if (!flow) return undefined;
-  if (flow === "device" || flow === "authorization_code" || flow === "client_credentials") {
-    return flow;
-  }
-  throw new ValidationError({
-    subtype: "invalid_flow",
-    message: `Unsupported OAuth flow "${flow}" (use device, authorization_code, or client_credentials)`,
-  });
-}
-
-function parsePortArg(raw: string): number {
-  if (!/^\d+$/.test(raw)) {
-    throw new ValidationError({
-      subtype: "invalid_port",
-      message: `--port must be an integer between 0 and 65535`,
-      details: { param: "--port" },
-    });
-  }
-  const port = Number(raw);
-  if (!Number.isInteger(port) || port < 0 || port > 65535) {
-    throw new ValidationError({
-      subtype: "invalid_port",
-      message: `--port must be an integer between 0 and 65535`,
-      details: { param: "--port" },
-    });
-  }
-  return port;
-}
-
-function parseSimpleFlags(
-  argv: readonly string[],
-  valueFlags: readonly string[],
-  boolFlags: readonly string[] = [],
-): Record<string, string> {
-  const out: Record<string, string> = {};
-  const valSet = new Set(valueFlags);
-  const boolSet = new Set(boolFlags);
-
-  for (let i = 0; i < argv.length; i++) {
-    const token = argv[i]!;
-    if (!token.startsWith("--")) {
-      throw new ValidationError({
-        subtype: "unexpected_argument",
-        message: `Unexpected argument "${token}"`,
-      });
-    }
-    const eq = token.indexOf("=");
-    const name = token.slice(2, eq < 0 ? undefined : eq);
-    const inline = eq < 0 ? undefined : token.slice(eq + 1);
-
-    if (boolSet.has(name)) {
-      out[name] = inline ?? "true";
-      continue;
-    }
-    if (valSet.has(name)) {
-      const val = inline ?? argv[++i];
-      if (!val || (inline === undefined && val.startsWith("--"))) {
-        throw new ValidationError({
-          subtype: "missing_required",
-          message: `Flag --${name} requires a value`,
-          details: { param: `--${name}` },
-        });
-      }
-      out[name] = val;
-      continue;
-    }
-    throw new ValidationError({
-      subtype: "unknown_argument",
-      message: `Unknown flag --${name}`,
-      details: { param: `--${name}` },
-    });
-  }
-  return out;
-}
-
-function openSystemBrowser(rawUrl: string): void {
-  let safeUrl: string;
-  try {
-    safeUrl = assertSafeOAuthUrl(rawUrl, "authorization_endpoint");
-  } catch {
-    return;
-  }
-
-  try {
-    if (process.platform === "win32") {
-      // Pass URL strictly via environment variable — NEVER through `cmd /c start`, which splits on `&` and allows shell injection.
-      Bun.spawn(
-        [
-          "powershell.exe",
-          "-NoProfile",
-          "-NonInteractive",
-          "-Command",
-          "Start-Process -FilePath $env:AI_KIT_AUTH_URL",
-        ],
-        {
-          env: { ...process.env, AI_KIT_AUTH_URL: safeUrl },
-          stdout: "ignore",
-          stderr: "ignore",
-        },
-      );
-      return;
-    }
-    const cmd = process.platform === "darwin" ? ["open", safeUrl] : ["xdg-open", safeUrl];
-    Bun.spawn(cmd, { stdout: "ignore", stderr: "ignore" });
-  } catch {
-    // Ignore when system browser launcher is unavailable (URL is already printed to stderr).
-  }
 }

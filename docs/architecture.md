@@ -33,6 +33,12 @@ L1 Infrastructure Primitives (zero business/protocol knowledge)
 4. **Adaptive MCP tool exposure**: `mode: "adaptive"` (default) exposes direct tools when `<= 25` tools are active for the account (with `notifications/tools/list_changed`), and automatically switches to 3 O(1)-context meta-tools (`search_tools`, `describe_tool`, `invoke_tool`) when `> 25`.
 5. **Write-safety & redaction**: `--dry-run` is rejected unless `policy.dryRun === true` and never executes non-GET REST mutations; sensitive JSON Pointer fields are redacted before validation so `plugin.onError` never observes raw secrets.
 
+## CLI setup and discovery
+
+- `createCli({ name, tools })` builds a local runtime. `createGatewayCli({ name, gateway, oauth })` shares one store and OAuth manager between CLI and stdio. The default session namespace includes the application, gateway, issuer, resource and configured client ID. Both shortcuts load the MCP adapter on demand. Passing a prebuilt runtime keeps stdio opt-in.
+- The HTTP catalog supplies a default gateway URL and transport for invocations. Runtime overrides take precedence. The CLI adapter owns bounded pagination and never follows a cursor on a write. See [the pagination argument](invariants.md#cli-inputs-and-pagination).
+- CLI `tools --verbose --json` and MCP `search_tools` with `verbose: true` return complete matching descriptors from the same listing used for summaries. This avoids separate lookups for each result.
+
 ## Discovery and execution
 
 The CLI and MCP adapters translate inputs and render results. They pass the selected descriptor, catalog version and any offline error to the runtime. The runtime validates the business input, checks write controls, runs hooks and chooses a local handler or a gateway invocation. Each catalog operation can retry once on a 401. Execution has its own single retry and checks cancellation before every attempt.

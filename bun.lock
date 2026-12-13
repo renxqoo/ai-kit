@@ -21,8 +21,6 @@
       "name": "@ai-kit/example-gateway-cli",
       "dependencies": {
         "@ai-kit/cli": "workspace:*",
-        "@ai-kit/core": "workspace:*",
-        "@ai-kit/mcp": "workspace:*",
       },
     },
     "examples/remote-mcp-server": {
@@ -36,8 +34,6 @@
       "name": "@ai-kit/example-static-cli",
       "dependencies": {
         "@ai-kit/cli": "workspace:*",
-        "@ai-kit/core": "workspace:*",
-        "@ai-kit/mcp": "workspace:*",
         "zod": "^4.0.0",
       },
     },
@@ -46,6 +42,7 @@
       "version": "0.1.0",
       "dependencies": {
         "@ai-kit/core": "workspace:*",
+        "@ai-kit/mcp": "workspace:*",
       },
       "devDependencies": {
         "zod": "^4.0.0",

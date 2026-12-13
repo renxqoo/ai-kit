@@ -10,9 +10,11 @@
 
 ## 方式 A：一键运行完整自动演示
 
+在仓库根目录执行以下命令。
+
 ```bash
-cd /Users/wrr/work/ai-kit
-bun examples/full-e2e-demo/src/demo.ts
+bun install
+bun run demo
 ```
 
 该脚本会在本地随机空闲端口启动网关与 Remote MCP，自动跑完登录 → 拉取工具列表 → 获取文档/订单内容 → 写操作干跑与确认 → 401 自动刷新 → 后台动态新增工具 → Remote MCP 多租户调用 → 登出撤销 全流程，并在结束后自动清理临时目录。
@@ -22,7 +24,6 @@ bun examples/full-e2e-demo/src/demo.ts
 **终端 1** — 启动本地 OAuth 2.1 网关与 Remote MCP 服务：
 
 ```bash
-cd /Users/wrr/work/ai-kit
 bun examples/full-e2e-demo/src/server.ts
 ```
 
@@ -35,6 +36,8 @@ bun examples/full-e2e-demo/src/cli.ts auth login
 # 2. 查看登录状态与当前账号支持的所有工具
 bun examples/full-e2e-demo/src/cli.ts auth status
 bun examples/full-e2e-demo/src/cli.ts tools
+# 一次查看订单工具的参数、示例和写入要求
+bun examples/full-e2e-demo/src/cli.ts tools orders --verbose
 bun examples/full-e2e-demo/src/cli.ts describe docs.get
 
 # 3. 获取业务内容
@@ -42,7 +45,10 @@ bun examples/full-e2e-demo/src/cli.ts docs list
 bun examples/full-e2e-demo/src/cli.ts docs get --id doc-001
 bun examples/full-e2e-demo/src/cli.ts orders list --status paid
 
-# 分页读取，下一页沿用相同的筛选条件和上一页返回的 meta.pagination.nextToken
+# 每页一条，自动收集最多 50 页。可用 --all=5 指定最多 5 页
+bun examples/full-e2e-demo/src/cli.ts orders list --status paid --limit 1 --all --json
+
+# 手动分页时沿用筛选条件，将上一页的 meta.pagination.nextToken 传给 --next-token
 bun examples/full-e2e-demo/src/cli.ts orders list --status paid --limit 1 --json
 bun examples/full-e2e-demo/src/cli.ts orders list --status paid --limit 1 --next-token ord-1001 --json
 

@@ -711,3 +711,30 @@ it("switching to meta on a forced refresh never refreshes a custom provider twic
     }
   }
 });
+
+it("verbose meta search returns precisely the matching descriptors in one call", async () => {
+  const tools = ["orders.list", "orders.count", "docs.get"].map((name) =>
+    defineTool({
+      name,
+      description: name,
+      examples: [{ id: "1" }],
+      input: z.object({ id: z.string() }),
+      run: (_, data) => ({ data }),
+    }),
+  );
+  const mcp = createHttpMcpHandler({ ...app, runtime: createRuntime({ tools }), mode: "meta" });
+  try {
+    const search = (await list(mcp))?.find((t) => t.name === "search_tools");
+    expect(search?.inputSchema).toMatchObject({ properties: { verbose: { type: "boolean" } } });
+    for (const group of ["orders", "docs", "missing"]) {
+      const expected = tools.filter((t) => t.descriptor.group === group).map((t) => t.descriptor);
+      expect((await call(mcp, "search_tools", { group, verbose: true })).data).toEqual(expected);
+      const summary = (await call(mcp, "search_tools", { group })).data as object[];
+      expect(summary).toHaveLength(expected.length);
+      for (const item of summary) expect(item).not.toHaveProperty("inputSchema");
+    }
+    expect((await call(mcp, "search_tools", { verbose: "false" })).error).toBeDefined();
+  } finally {
+    await mcp.close();
+  }
+});

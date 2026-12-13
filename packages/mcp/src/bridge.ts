@@ -264,6 +264,7 @@ async function dispatchMetaCall(
 }
 
 function formatMetaSearch(listed: ToolList, args: Record<string, unknown>): CallToolResult {
+  const verbose = assertOptionalBoolean(args.verbose, "verbose");
   const query = assertOptionalString(args.query, "query") ?? "";
   const group = (assertOptionalString(args.group, "group") ?? "").trim();
   let matched = query ? filterToolsByQuery(listed.tools, query) : listed.tools;
@@ -274,12 +275,14 @@ function formatMetaSearch(listed: ToolList, args: Record<string, unknown>): Call
   return okResult({
     ok: true,
     tool: META_TOOL_SEARCH,
-    data: matched.map((t) => ({
-      name: t.name,
-      ...(t.group ? { group: t.group } : {}),
-      mode: t.policy.mode,
-      description: t.description,
-    })),
+    data: verbose
+      ? matched
+      : matched.map((t) => ({
+          name: t.name,
+          ...(t.group ? { group: t.group } : {}),
+          mode: t.policy.mode,
+          description: t.description,
+        })),
     meta: {
       count: matched.length,
       catalogVersion: listed.version,
@@ -448,6 +451,10 @@ function buildMetaTools(totalCount: number): McpTool[] {
       inputSchema: {
         type: "object",
         properties: {
+          verbose: {
+            type: "boolean",
+            description: "Include full input schemas, policies, and examples in one search",
+          },
           query: { type: "string", description: "Keywords to filter tools by name/description" },
           group: { type: "string", description: "Optional business domain group filter" },
           refresh: { type: "boolean", description: "Force refresh tool catalog from gateway" },

@@ -135,6 +135,7 @@ export function createHttpCatalog(options: HttpCatalogOptions): CatalogProvider 
   }
 
   return {
+    gateway: { baseUrl: normalizedBase, fetch: options.fetch },
     list,
     invalidate: cache.invalidate,
     async get(name, auth, opts) {

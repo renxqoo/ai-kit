@@ -30,10 +30,7 @@ const remoteCatalog = createHttpCatalog({
   cache: createLruCacheStore(512),
   ttlMs: 30_000,
 });
-const remoteRuntime = createRuntime({
-  baseUrl: gateway.baseUrl,
-  catalog: remoteCatalog,
-});
+const remoteRuntime = createRuntime({ catalog: remoteCatalog });
 
 const mcpController: HttpMcpController = createHttpMcpHandler({
   name: "acme-remote-mcp",

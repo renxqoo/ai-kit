@@ -1,6 +1,6 @@
 # SDK invariants and regression evidence
 
-The local Git history contains one commit, `60d4e39`. Its tests contain 42 distinct identifiers when counting both groups and their nested labels. These labels overlap. They cannot establish a count of historical bugs. The current checkout adds P8b, P9e and P10–P13. The review covers those files too. No separate fix commits or external issue history were available.
+The first review started from a single available commit, `60d4e39`. Its tests contain 42 distinct identifiers when counting both groups and their nested labels. These labels overlap. They cannot establish a count of historical bugs. The reviewed checkout added P8b, P9e and P10–P13. The review covers those files too. No separate fix commits or external issue history were available.
 
 The original identifiers are P1–P8, P9a–P9d, B1–B14, C2–C5, H1, H2, H4–H7, H9, H12, M1–M3 and R3. The protocol suites retain integration examples alongside generated properties and finite case tables. The proofs below concern the specified models. Timing on every operating system, arbitrary gateway behavior and the entire TypeScript program remain unproved.
 
@@ -32,6 +32,14 @@ The original identifiers are P1–P8, P9a–P9d, B1–B14, C2–C5, H1, H2, H4�
 ## Proofs and finite checks
 
 These arguments apply under the hypotheses stated below. The tests check the implementation against those arguments. Seeded samples cover only the inputs they generate.
+
+### CLI inputs and pagination
+
+The [CLI usability properties](../packages/cli/src/__tests__/usability.property.test.ts) reproduce three failures. A separated `--yes false` executed a confirmed write with a positional label of `false`. A positional name silently replaced a named value. A paginated result showed no continuation in a terminal.
+
+- **Explicit confirmation.** The parser consumes a separated false token as part of `--yes` or `-y`. The result is false. Both spellings share one control key, so a second occurrence fails before invocation. A required confirmation therefore cannot be satisfied by this input. A separated false token after `--dry-run` stops parsing with an error. A literal positional token can still follow `--`.
+- **Scalar assignment.** A recognized spelling maps to one canonical field. After its first assignment the field is an own property, even when its value is false. Every further scalar assignment, including from a positional slot, checks ownership before writing. By induction over accepted tokens, each scalar field has at most one assignment. Repeated array flags append items. Fields inside a complete JSON document follow the JSON parser's own rules.
+- **Bounded reads.** The parser enables automatic pagination only for read descriptors with a string cursor and no conflicting business flag. Fix a page budget `L` between 1 and 100. At the start of iteration `i`, the set contains the initial cursor (possibly undefined) and the `i−1` distinct continuation tokens already followed. Its size is `i`. Continuation requires a fresh nonempty token and `i < L`. Inserting that token reduces `L−i` by one. Thus at most `L` logical invocations occur. Each appends the page's array in order. At the cap the returned metadata retains the next cursor. A failed page produces no partial success. This proves a request bound, while completeness depends on the gateway's cursor semantics and a stable dataset.
 
 ### Execution and dispatch
 

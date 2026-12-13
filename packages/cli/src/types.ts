@@ -1,4 +1,6 @@
-import type { OAuth21Manager } from "@ai-kit/core/auth";
+import type { OAuth21Manager, OAuth21ManagerOptions } from "@ai-kit/core/auth";
+import type { TransactionalStore } from "@ai-kit/core/store";
+import type { AnyLocalTool } from "@ai-kit/core/tool-contract";
 import type { ToolRuntime } from "@ai-kit/core/runtime";
 
 export interface CliIo {
@@ -8,12 +10,14 @@ export interface CliIo {
   stdin?: { isTTY?: boolean; readAll(): Promise<string> };
 }
 
-export interface CreateCliOptions {
+interface CliSettings {
   /** CLI binary / application name (explicit — never guessed by crawling parent directories). */
   name: string;
-  version: string;
+  /** Defaults to 0.0.0. */
+  version?: string;
   description?: string;
-  runtime: ToolRuntime;
+  /** Enable the built-in stdio adapter. Defaults to true for tools and gateway shortcuts. */
+  mcp?: boolean;
   /** Optional local OAuth 2.1 manager enabling `auth login|status|logout|register`. */
   authManager?: OAuth21Manager;
   /** Auto-open system browser on interactive `auth login` (default true in TTY `run()`; pass `false` or custom opener). */
@@ -28,6 +32,40 @@ export interface CreateCliOptions {
   helpTimeoutMs?: number;
   /** Optional custom human formatters keyed by canonical tool name. */
   humanFormatters?: Record<string, (data: unknown, meta?: Record<string, unknown>) => string>;
+}
+
+export interface CreateCliOptions extends CliSettings {
+  runtime: ToolRuntime;
+  tools?: never;
+}
+
+export interface LocalCliOptions extends CliSettings {
+  tools: readonly AnyLocalTool[];
+  runtime?: never;
+}
+
+export interface GatewayCliOptions extends Omit<CliSettings, "authManager"> {
+  gateway: string;
+  tools?: readonly AnyLocalTool[];
+  /** Defaults to the gateway for both issuer and resource. */
+  oauth?: Omit<OAuth21ManagerOptions, "namespace" | "store" | "fetch" | "openBrowser"> & {
+    namespace?: string;
+  };
+  /** Override the default directory under ~/.ai-kit. Ignored when store is supplied. */
+  stateDir?: string;
+  store?: TransactionalStore;
+  /** Catalog freshness window in milliseconds. */
+  ttlMs?: number;
+  /** Shared by login, catalog, and invocation. */
+  fetch?: OAuth21ManagerOptions["fetch"];
+}
+
+export interface ConfiguredCli extends CliApp {
+  readonly runtime: ToolRuntime;
+}
+
+export interface GatewayCli extends ConfiguredCli {
+  readonly authManager: OAuth21Manager;
 }
 
 export interface CliApp {

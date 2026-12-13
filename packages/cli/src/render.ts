@@ -1,18 +1,15 @@
 import { serializeError, type AiKitError } from "@ai-kit/core/errors";
 import {
+  hasControlChars,
   isPlainRecord,
+  schemasAtValue,
+  redactSensitive,
   type JsonSchema,
   type StructuredData,
   type ToolDescriptor,
   type ToolMeta,
 } from "@ai-kit/core/tool-contract";
-import {
-  inspectFlagSchema,
-  toKebabCase,
-  toolCommand,
-  toolFields,
-  toolFlagBindings,
-} from "./argv.js";
+import { inspectFlagSchema, fieldLabel, toolCommand, toolFields } from "./argv.js";
 
 /** Always emits compact JSON terminated with `\n`. */
 export function renderJsonSuccess(source: string, data: StructuredData, meta?: ToolMeta): string {
@@ -26,10 +23,90 @@ export function renderJsonError(error: AiKitError): string {
   return `${JSON.stringify({ ok: false, error: serializeError(error) })}\n`;
 }
 
-export function renderHumanError(error: AiKitError): string {
+export function renderHumanError(
+  error: AiKitError,
+  bin: string,
+  tool?: ToolDescriptor,
+  hasAuth?: boolean,
+  input?: Record<string, unknown>,
+): string {
   const lines = [`Error [${error.category}/${error.subtype}]: ${error.message}`];
-  if (error.hint) lines.push(`Hint: ${error.hint}`);
+  if (error.subtype === "missing_client_id" && hasAuth) {
+    lines.push(
+      "Configure an OAuth client ID or run `" +
+        bin +
+        " auth register` if the provider supports registration.",
+    );
+  } else if (error.subtype === "tool_disabled" || error.details?.catalogOutdated) {
+    lines.push("Run `" + bin + " tools --refresh` to see the current commands.");
+  } else if (error.category === "authentication" && hasAuth) {
+    lines.push(`Run \`${bin} auth login\` to sign in.`);
+  } else if (tool && error.category === "confirmation") {
+    if (tool.policy.mode === "write" && tool.policy.dryRun)
+      lines.push("Preview with --dry-run first.");
+    lines.push("Add --yes only after reviewing and confirming the write.");
+  } else if (error.subtype === "missing_idempotency_key") {
+    lines.push("Pass --idempotency-key <unique-key>. Reuse it only when retrying this operation.");
+  } else {
+    if (error.hint) lines.push(`Hint: ${error.hint}`);
+    if (tool && error.category === "validation") {
+      const { properties, required, flags } = toolFields(tool);
+      const rawIssues = error.details?.issues;
+      const issues = Array.isArray(rawIssues)
+        ? rawIssues.filter(
+            (issue) => typeof issue?.path === "string" && typeof issue.message === "string",
+          )
+        : [];
+      if (issues.length)
+        lines[0] = `Error [${error.category}/${error.subtype}]: Check the input for ${tool.name}`;
+      const missing = new Set<string>();
+      for (const issue of issues) {
+        if (input && required.has(issue.path) && !Object.hasOwn(input, issue.path)) {
+          missing.add(fieldLabel(issue.path, flags));
+          continue;
+        }
+        const [key, ...tail] = issue.path.split(".");
+        const label = key && Object.hasOwn(properties, key) ? fieldLabel(key, flags) : key;
+        lines.push(`  ${[label, ...tail].join(".")} — ${issue.message}`);
+      }
+      if (missing.size) lines.push("Missing required parameters: " + [...missing].join(", "));
+      lines.push(`Run \`${bin} ${toolCommand(tool.name)} --help\` for parameters.`);
+    }
+  }
   return `${lines.join("\n")}\n`;
+}
+
+function quote(value: string): string {
+  return "'" + value.replaceAll("'", "'\\''") + "'";
+}
+
+export function renderPage(
+  tool: ToolDescriptor,
+  meta: ToolMeta,
+  pageLimit?: number,
+  rows?: number,
+): string {
+  const page = meta.pagination;
+  if (!page) return "";
+  const shown = meta.count ?? rows;
+  const count =
+    shown === undefined ? "" : `${shown} shown${page.total == null ? "" : " of " + page.total}. `;
+  if (page.complete) return count + "No more pages.\n";
+  const { properties, flags, canPage } = toolFields(tool);
+  if (
+    typeof page.nextToken !== "string" ||
+    !page.nextToken ||
+    hasControlChars(page.nextToken) ||
+    !Object.hasOwn(properties, "nextToken")
+  )
+    return count + "More pages available. See --json for details.\n";
+  const cursor = fieldLabel("nextToken", flags);
+  const all = canPage && rows !== undefined ? (pageLimit ? " --all" : " or use --all") : "";
+  const next = cursor.startsWith("--")
+    ? cursor + "=" + quote(page.nextToken)
+    : "nextToken via --input";
+  const status = pageLimit ? "Page limit reached" : "More available";
+  return count + `${status}. Keep the same filters and pass ${next}${all}.\n`;
 }
 
 export function renderHumanData(data: StructuredData): string {
@@ -68,6 +145,7 @@ export function renderAppHelp(
     "",
     "Built-in commands:",
     "  tools [query] [--refresh]          List or search available tools for the current account",
+    "  tools [query] --verbose            Include schemas, policies, and examples",
     "  describe <tool> [--refresh]        Inspect a tool's full JSON Schema, policy, and examples",
   ];
   if (options.hasAuth) {
@@ -179,24 +257,19 @@ export function renderToolHelp(binName: string, tool: ToolDescriptor): string {
     lines.push("", `Positional arguments: ${tool.positionalArgs.map((p) => `<${p}>`).join(" ")}`);
   }
 
-  const { properties: props, required } = toolFields(tool.inputSchema);
+  const { properties: props, required, flags, canPage } = toolFields(tool);
   const entries = Object.entries(props);
   if (entries.length > 0) {
     lines.push("", "Parameters:");
-    const flags = toolFlagBindings(props);
     for (const [key, rawSchema] of entries) {
-      const alias = toKebabCase(key);
-      const flag =
-        flags.get(alias)?.name === key
-          ? `--${alias}`
-          : flags.get(key)?.name === key
-            ? `--${key}`
-            : `${key} (via --input)`;
+      const flag = fieldLabel(key, flags);
       const schema: JsonSchema = isPlainRecord(rawSchema) ? rawSchema : {};
       const type = formatSchemaType(schema, tool.inputSchema);
       const req = required.has(key) ? " (required)" : "";
       const desc = typeof schema.description === "string" ? ` — ${schema.description}` : "";
-      lines.push(`  ${flag.padEnd(22)} ${type}${req}${desc}`);
+      const details = formatConstraints(schema, tool.inputSchema);
+      const pos = tool.positionalArgs?.includes(key) ? " (or positional)" : "";
+      lines.push(`  ${flag.padEnd(22)} ${type}${req}${pos}${details}${desc}`);
     }
   }
 
@@ -206,6 +279,11 @@ export function renderToolHelp(binName: string, tool: ToolDescriptor): string {
     "  --input <json>                     Provide complete JSON document input",
     "  --input-file <path>                Read JSON input from a file",
   );
+  if (canPage) {
+    lines.push(
+      "  --all[=<pages>]                    Collect array pages (default 50, maximum 100)",
+    );
+  }
   if (tool.policy.mode === "write") {
     if (tool.policy.dryRun) {
       lines.push("  --dry-run                          Preview without mutating state");
@@ -217,8 +295,38 @@ export function renderToolHelp(binName: string, tool: ToolDescriptor): string {
       lines.push("  --idempotency-key <key>            Idempotency key for safe retries");
     }
   }
+  if (tool.examples?.length) {
+    lines.push("", "Examples:");
+    const write = tool.policy.mode === "write" ? tool.policy : undefined;
+    for (const example of tool.examples.slice(0, 3)) {
+      const json = JSON.stringify(redactSensitive(example, write?.sensitiveFields));
+      lines.push(
+        write && !write.dryRun
+          ? "  " + json
+          : `  ${binName} ${toolCommand(tool.name)}${write ? " --dry-run" : ""} --input ${quote(json)}`,
+      );
+    }
+  }
   if (tool.usageHint) lines.push("", `Hint: ${tool.usageHint}`);
   return `${lines.join("\n")}\n`;
+}
+
+function formatConstraints(schema: JsonSchema, root: JsonSchema): string {
+  const hints = new Set<string>();
+  for (const node of schemasAtValue(root, schema, false)) {
+    if (Array.isArray(node.enum))
+      hints.add(node.enum.map((value) => JSON.stringify(value)).join(" | "));
+    if (Object.hasOwn(node, "const")) hints.add(JSON.stringify(node.const));
+    if (node.minimum != null || node.maximum != null)
+      hints.add(`${node.minimum ?? ""}..${node.maximum ?? ""}`);
+    if (node.minLength != null || node.maxLength != null)
+      hints.add(`length: ${node.minLength ?? ""}..${node.maxLength ?? ""}`);
+    if (node.default !== undefined) hints.add("default: " + JSON.stringify(node.default));
+  }
+  const { types } = inspectFlagSchema(schema, root);
+  if (types.length === 1 && types[0] === "boolean") hints.add("true | false");
+  if (types.length === 1 && types[0] === "array") hints.add("repeat flag for each item");
+  return hints.size ? " [" + [...hints].join(", ") + "]" : "";
 }
 
 function formatSchemaType(schema: JsonSchema, rootSchema: JsonSchema): string {
