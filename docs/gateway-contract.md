@@ -56,6 +56,14 @@ This document defines the HTTP and OAuth 2.1 contract expected by `@ai-kit/core`
 }
 ```
 
+### Catalog consistency
+
+Tool names must be unique within one remote response. A remote tool takes precedence over a local tool with the same name. A forced refresh can use conditional GET. If that request fails, the error reaches the caller. Ordinary reads may reuse a stale snapshot on a retryable network or API error when `staleOnError` is enabled. The snapshot carries `offlineError` for that read only. A miss after failed revalidation reports the upstream failure. A miss in a still-fresh cached snapshot triggers one conditional lookup in `get`, `describe` or dispatch.
+
+The SDK caches one snapshot per gateway, catalog path, subject and normalized scope set. A public request has a distinct identity. The cache checks three revisions for the gateway, subject and scope set. An omitted invalidation target changes the gateway revision. An identity without scopes changes the subject revision. An identity with scopes changes only the matching scope set. HTTP MCP change notifications invalidate every scope set for the named subject.
+
+The current cache namespace starts cold after an upgrade. Earlier catalog snapshots are ignored. Shared adapters must support read-after-write consistency for each key. The built-in LRU stores revision markers separately from data slots. A custom store can provide a shared `revisions` store for the same purpose.
+
 ## 3. Unified Tool Invocation
 
 ### `POST /v1/tools/:name/invoke`
@@ -82,5 +90,6 @@ This document defines the HTTP and OAuth 2.1 contract expected by `@ai-kit/core`
   - `401`: expired/invalid token (triggers singleflight refresh on CLI / Local MCP; returned to client on Remote MCP).
   - `403` with `{ "subtype": "tool_disabled", "message": "..." }`: admin disabled this tool for the account; client invalidates cached catalog immediately.
   - `409` with `{ "subtype": "catalog_outdated", "message": "..." }`: tool schema changed; client invalidates cached catalog.
+  - `409` with `{ "subtype": "idempotency_conflict" }` means a prior operation used this key for different input. Automatic retries cannot resolve it.
 
-_(Fallback: gateways without a unified `/invoke` endpoint may include an optional `http: { method, path, payload? }` binding on each tool descriptor in `/v1/tools`.)_
+Gateways without a unified `/invoke` endpoint may supply an `http: { method, path, payload? }` binding per tool. GET bindings require query parameters. Declaring `payload: "body"` on GET rejects the catalog because the HTTP client cannot deliver those fields. A non-GET REST preview is computed locally and sends no mutation.

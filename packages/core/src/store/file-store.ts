@@ -12,6 +12,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { InternalError } from "../errors/index.js";
 import { withSqliteLock } from "./sqlite-lock.js";
+import { runTransaction } from "./transaction.js";
 import type { StoreTransaction, TransactionalStore } from "./types.js";
 
 export interface FileStoreOptions {
@@ -153,48 +154,16 @@ export function createFileStore(options: FileStoreOptions): TransactionalStore {
       return withSqliteLock(
         locksDir,
         key,
-        async () => {
+        () => {
           const path = filePathFor(key);
-          let current: TDoc | null | undefined;
-          let dirty = false;
-          let active = true;
-
-          const ensureActive = () => {
-            if (!active) {
-              throw new InternalError({
-                subtype: "transaction_closed",
-                message: "Store transaction is already closed",
-              });
-            }
-          };
-
-          try {
-            const result = await operation({
-              read() {
-                ensureActive();
-                if (current === undefined) current = readDoc<TDoc>(path);
-                return current === null ? null : structuredClone(current);
-              },
-              write(value) {
-                ensureActive();
-                current = structuredClone(value);
-                dirty = true;
-              },
-              clear() {
-                ensureActive();
-                current = null;
-                dirty = true;
-              },
-            });
-
-            if (dirty) {
-              if (current === null || current === undefined) removeDoc(path);
-              else writeDocAtomic(path, current);
-            }
-            return result;
-          } finally {
-            active = false;
-          }
+          return runTransaction(
+            operation,
+            () => readDoc<TDoc>(path),
+            (value) => {
+              if (value === null) removeDoc(path);
+              else writeDocAtomic(path, value);
+            },
+          );
         },
         { timeoutMs: options.lockTimeoutMs, signal: txOpts?.signal },
       );

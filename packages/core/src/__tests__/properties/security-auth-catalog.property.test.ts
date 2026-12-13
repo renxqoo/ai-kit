@@ -5,7 +5,9 @@ import { describe, expect, it } from "bun:test";
 import * as z from "zod";
 import {
   ApiError,
+  assertSafeHeaderValue,
   assertSafeIdempotencyHeader,
+  AuthenticationError,
   buildWwwAuthenticateHeader,
   createHttpCatalog,
   createIntrospectionVerifier,
@@ -15,6 +17,9 @@ import {
   createOAuth21Manager,
   createRuntime,
   defineTool,
+  exitCodeOf,
+  isPlainRecord,
+  NetworkError,
   OAuth21Client,
   PolicyError,
   redactSensitive,
@@ -29,7 +34,7 @@ import { forAll } from "../pbt.js";
 
 const ALNUM = "abcdefghijklmnopqrstuvwxyz0123456789";
 
-describe("@ai-kit/core — Property Tests for All Fixed Bugs & Invariants", () => {
+describe("@ai-kit/core — Contract and regression properties", () => {
   it("P1 (B1/C3/C4): RFC 8707 expectedResource fails closed on missing/wrong aud and tenants never collide", async () => {
     await forAll({ runs: 60, seed: 101 }, async (rng) => {
       const resource = `https://mcp-${rng.string(ALNUM, 3, 6)}.example.com/mcp`;
@@ -388,7 +393,7 @@ describe("@ai-kit/core — Property Tests for All Fixed Bugs & Invariants", () =
     }
   });
 
-  it("P5 (B3/B7/B10/B13/M2/M3): LRU recency & bounds match reference model, singleflight isolates & recovers from aborts, invalidate & compaction preserve monotonicity, catalog refreshes on 401 for list & invoke, logout revocation truthful", async () => {
+  it("P5 (B3): LRU capacity and recency follow the reference model", async () => {
     // LRU strict capacity + recency order verified against reference LRU model for cap in [0..6]
     await forAll({ runs: 50, seed: 505 }, async (rng) => {
       const cap = rng.int(0, 6);
@@ -440,8 +445,9 @@ describe("@ai-kit/core — Property Tests for All Fixed Bugs & Invariants", () =
         expect(got).toEqual(expected === undefined ? null : { i: expected });
       }
     });
+  });
 
-    // Singleflight abort isolation, immediate post-abort recovery (M2), & generation-fenced invalidation
+  it("P5 (M2/M3): catalog cancellation and compaction fence pending fetches", async () => {
     let fetchCounter = 0;
     const cat = createHttpCatalog({
       baseUrl: "https://gw.example",
@@ -484,10 +490,8 @@ describe("@ai-kit/core — Property Tests for All Fixed Bugs & Invariants", () =
     expect(recovered.version).toBe("v3");
     expect(coalesced.version).toBe("v3");
 
-    // Invalidation monotonicity across `keyGenerations` compaction (M3):
-    // First raise alice's own keyGeneration offset to 3, start an in-flight fetch (startGen = G + 3),
-    // then force compaction WITHOUT calling invalidate(alice) again — compaction MUST advance
-    // globalGeneration past G + 3 (`maxGenerationOffset() + 1`) so pSlow NEVER resurrects stale cache!
+    // Advance this subject before starting a slow read. Unrelated invalidations then
+    // compact local stamps, so the pre-compaction fetch must not populate the cache.
     await cat.invalidate!(alice);
     await cat.invalidate!(alice);
     await cat.invalidate!(alice);
@@ -499,8 +503,9 @@ describe("@ai-kit/core — Property Tests for All Fixed Bugs & Invariants", () =
     await pSlow;
     const afterCompaction = await cat.list(alice);
     expect(afterCompaction.version).toBe("v5");
+  });
 
-    // Concurrent subject-wide invalidations on an async store never corrupt trackedKeyCount or wipe newer keys
+  it("P5 (B7): concurrent subject invalidations remove every cached scope set", async () => {
     const asyncStore = createMemoryStore();
     let asyncFetches = 0;
     const concCat = createHttpCatalog({
@@ -515,11 +520,14 @@ describe("@ai-kit/core — Property Tests for All Fixed Bugs & Invariants", () =
       concCat.invalidate!({ subject: "alice", token: "" }),
       concCat.invalidate!({ subject: "alice", token: "" }),
     ]);
-    // Both scope variants must have been invalidated synchronously
     const postConc = await concCat.list({ subject: "alice", token: "t", scopes: ["a"] });
     expect(postConc.version).toBe("c3");
+    expect((await concCat.list({ subject: "alice", token: "t", scopes: ["b"] })).version).toBe(
+      "c4",
+    );
+  });
 
-    // Session refresh singleflight: concurrent abort isolation + immediate post-abort recovery (M2)
+  it("P5 (M2): cancelling a refresh waiter leaves other waiters independent", async () => {
     let refreshCalls = 0;
     const sessStore = createMemoryStore();
     const sessMgr = createOAuth21Manager({
@@ -582,8 +590,9 @@ describe("@ai-kit/core — Property Tests for All Fixed Bugs & Invariants", () =
     expect(rSolo2Res?.token).toBe("rotated_3");
     expect(rSolo3Res?.token).toBe("rotated_3");
     expect(refreshCalls).toBe(3);
+  });
 
-    // Catalog 401 triggers transparent refresh on BOTH `listTools()` AND direct `invoke()`
+  it("P5 (B10): catalog 401 refreshes during discovery and invocation", async () => {
     for (const mode of ["listTools", "invoke"] as const) {
       let tok = "expired";
       let refreshed = 0;
@@ -634,8 +643,9 @@ describe("@ai-kit/core — Property Tests for All Fixed Bugs & Invariants", () =
         if (invoked.ok) expect(invoked.data).toEqual({ echoed: true });
       }
     }
+  });
 
-    // Logout without revocation_endpoint truthfully returns revoked: false
+  it("P5 (B13): logout reports missing revocation support", async () => {
     const mgr = createOAuth21Manager({
       namespace: "norev",
       endpoints: { tokenEndpoint: "https://as.example/token" },
@@ -644,8 +654,9 @@ describe("@ai-kit/core — Property Tests for All Fixed Bugs & Invariants", () =
     });
     await mgr.login({ flow: "client_credentials" });
     expect(await mgr.logout()).toEqual({ cleared: true, revoked: false });
+  });
 
-    // SQLite lock queued waiter re-checks AbortSignal upon waking and never executes operation (Low 3)
+  it("P5: a cancelled SQLite waiter cannot enter after release", async () => {
     const lockDir = mkdtempSync(join(tmpdir(), "ai-kit-lock-pbt-"));
     try {
       let waiterRan = false;
@@ -678,7 +689,7 @@ describe("@ai-kit/core — Property Tests for All Fixed Bugs & Invariants", () =
     }
   });
 
-  it("P6 (B8/B9/B10/B11): Callback ignores wrong-state DoS, validator rejects non-objects & checks anyOf, REST preserves `data` sibling keys, offline local tool runs", async () => {
+  it("P6 (B8): loopback completes only for the expected state", async () => {
     // Callback ignores pre-state hostile error requests and completes cleanly on valid state
     const cb = startLoopbackCallbackServer({
       expectedState: "expected_secret_state",
@@ -696,8 +707,9 @@ describe("@ai-kit/core — Property Tests for All Fixed Bugs & Invariants", () =
     } finally {
       cb.close();
     }
+  });
 
-    // Validator rejects non-objects even when inputSchema omits `type: "object"` and enforces `anyOf`
+  it("P6 (B9): object-only input and anyOf validation", async () => {
     for (const bad of [null, "str", 123, true, [1, 2]]) {
       await expect(
         validateToolInput({ properties: { id: { type: "string" } } }, bad),
@@ -712,8 +724,9 @@ describe("@ai-kit/core — Property Tests for All Fixed Bugs & Invariants", () =
     };
     await expect(validateToolInput(anyOfSchema, {})).rejects.toThrow(ValidationError);
     expect(await validateToolInput(anyOfSchema, { a: "ok" })).toEqual({ a: "ok" });
+  });
 
-    // REST output with sibling fields + primitive `data` is preserved intact
+  it("P6 (B11): REST responses preserve data siblings", async () => {
     const restCat: CatalogProvider = {
       async list() {
         return {
@@ -746,8 +759,9 @@ describe("@ai-kit/core — Property Tests for All Fixed Bugs & Invariants", () =
     const blob = await restRt.invoke({ tool: "blobs.get" });
     expect(blob.ok).toBe(true);
     if (blob.ok) expect(blob.data).toEqual({ id: "b1", mime: "text/plain", data: "raw-string" });
+  });
 
-    // Offline local tool explicitly opting into `requireAuth: false` works even when remote gateway is down & unauthenticated
+  it("P6 (B10): offline tools remain callable without a session", async () => {
     const offlineTool = defineTool({
       name: "local.diag",
       description: "Offline diag",
@@ -1001,5 +1015,832 @@ describe("@ai-kit/core — Property Tests for All Fixed Bugs & Invariants", () =
       expect((err as ApiError).subtype).toBe("jwks_invalid");
       expect((err as ApiError).code).toBe(502);
     }
+  });
+
+  it("P10 (R2/R13): Local OAuth sessions fail closed on expiry/revocation/abort, token auth errors map to exit 3, and discovery security errors never fall back to overrides", async () => {
+    await forAll({ runs: 30, seed: 1010 }, async (rng) => {
+      const ns = `p10_${rng.string(ALNUM, 4, 8)}`;
+      const expiredOffsetMs = rng.int(1, 300_000);
+      const hasRefresh = rng.bool();
+
+      const store = createMemoryStore();
+      await store.set(`oauth:session:${ns}`, {
+        sessionId: `sess_${rng.string(ALNUM, 4, 6)}`,
+        accessToken: `expired_${rng.string(ALNUM, 6, 10)}`,
+        ...(hasRefresh ? { refreshToken: `rt_${rng.string(ALNUM, 6, 10)}` } : {}),
+        expiresAt: Date.now() - expiredOffsetMs,
+        scopes: ["read"],
+        grantFlow: "device",
+        user: { subject: `u_${rng.string(ALNUM, 3, 6)}` },
+        storedAt: Date.now() - expiredOffsetMs - 10_000,
+      });
+
+      const mgr = createOAuth21Manager({
+        namespace: ns,
+        endpoints: { tokenEndpoint: "https://as.example/token" },
+        store,
+        fetch: async () =>
+          Response.json({ error: "invalid_grant", error_description: "revoked" }, { status: 400 }),
+      });
+
+      let executed = false;
+      const rt = createRuntime({
+        tools: [
+          defineTool({
+            name: "vault.read",
+            description: "Protected local tool",
+            async run() {
+              executed = true;
+              return { data: { secret: true } };
+            },
+          }),
+        ],
+        auth: mgr.resolver,
+      });
+
+      // Expired unrefreshable OR revoked-refresh sessions MUST fail closed (never execute protected local tool)
+      const res = await rt.invoke({ tool: "vault.read" });
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect(res.error).toBeInstanceOf(AuthenticationError);
+      expect(executed).toBe(false);
+      if (hasRefresh) {
+        expect(await store.get(`oauth:session:${ns}`)).toBeNull();
+      }
+
+      // Auth endpoint errors (`invalid_grant`, `invalid_client`, `unauthorized_client`) classify as AuthenticationError (exit 3)
+      const oauthErrCode = rng.pick(["invalid_grant", "invalid_client", "unauthorized_client"]);
+      const client = new OAuth21Client({
+        endpoints: {
+          tokenEndpoint: "https://as.example/token",
+          deviceAuthorizationEndpoint: "https://as.example/device",
+        },
+        fetch: async () => Response.json({ error: oauthErrCode }, { status: 400 }),
+      });
+      for (const call of [
+        () =>
+          client.exchangeAuthorizationCode({
+            code: "c",
+            codeVerifier: "v",
+            redirectUri: "http://127.0.0.1:9000/cb",
+          }),
+        () => client.requestDeviceAuthorization({ scope: "read" }),
+      ]) {
+        try {
+          await call();
+          expect.unreachable("Expected AuthenticationError");
+        } catch (err) {
+          expect(err).toBeInstanceOf(AuthenticationError);
+          expect(exitCodeOf((err as AuthenticationError).category)).toBe(3);
+        }
+      }
+
+      // RFC 8414 §3.3 issuer_mismatch & unsafe_oauth_url MUST NOT be masked by explicit endpoint overrides
+      const host = `${rng.string(ALNUM, 4, 8)}.example.com`;
+      const mixupClient = new OAuth21Client({
+        issuer: `https://${host}`,
+        endpoints: { tokenEndpoint: `https://${host}/fallback/token` },
+        fetch: async () =>
+          Response.json({
+            issuer: `https://evil-${host}`,
+            token_endpoint: `https://evil-${host}/token`,
+          }),
+      });
+      await expect(mixupClient.resolveEndpoints()).rejects.toThrow(/issuer/i);
+
+      const unsafeMetaClient = new OAuth21Client({
+        issuer: `https://${host}`,
+        endpoints: { tokenEndpoint: `https://${host}/fallback/token` },
+        fetch: async () =>
+          Response.json({
+            issuer: `https://${host}`,
+            token_endpoint: `http://evil-${host}/token`,
+          }),
+      });
+      await expect(unsafeMetaClient.resolveEndpoints()).rejects.toThrow(/https/i);
+    });
+
+    // Non-expired session within proactive skew whose refresh returns `invalid_grant` clears session & returns null
+    const soonStore = createMemoryStore();
+    await soonStore.set("oauth:session:p10_soon_revoked", {
+      sessionId: "s_soon",
+      accessToken: "soon_tok",
+      refreshToken: "revoked_rt",
+      expiresAt: Date.now() + 5_000,
+      scopes: ["read"],
+      grantFlow: "device",
+      user: { subject: "dave" },
+      storedAt: Date.now(),
+    });
+    const soonMgr = createOAuth21Manager({
+      namespace: "p10_soon_revoked",
+      endpoints: { tokenEndpoint: "https://as.example/token" },
+      store: soonStore,
+      fetch: async () => Response.json({ error: "invalid_grant" }, { status: 400 }),
+    });
+    expect(await soonMgr.resolver.resolve()).toBeNull();
+    expect(await soonStore.get("oauth:session:p10_soon_revoked")).toBeNull();
+
+    // Proactive refresh cancellation MUST propagate NetworkError("cancelled") and never run local tools
+    const cancelStore = createMemoryStore();
+    await cancelStore.set("oauth:session:p10_cancel", {
+      sessionId: "s_cancel",
+      accessToken: "soon_expiring",
+      refreshToken: "rt_cancel",
+      expiresAt: Date.now() + 5_000,
+      scopes: ["read"],
+      grantFlow: "device",
+      user: { subject: "carol" },
+      storedAt: Date.now(),
+    });
+    const cancelMgr = createOAuth21Manager({
+      namespace: "p10_cancel",
+      endpoints: { tokenEndpoint: "https://as.example/token" },
+      store: cancelStore,
+      fetch: async (_u, init) => {
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(resolve, 200);
+          init?.signal?.addEventListener("abort", () => {
+            clearTimeout(t);
+            reject(new Error("aborted"));
+          });
+        });
+        return Response.json({ access_token: "fresh", expires_in: 3600 });
+      },
+    });
+    let ranAfterCancel = false;
+    const cancelRt = createRuntime({
+      tools: [
+        defineTool({
+          name: "local.op",
+          description: "Protected",
+          async run() {
+            ranAfterCancel = true;
+            return { data: { ok: true } };
+          },
+        }),
+      ],
+      auth: cancelMgr.resolver,
+    });
+    const ac = new AbortController();
+    setTimeout(() => ac.abort("stop"), 10);
+    const cancelledRes = await cancelRt.invoke({ tool: "local.op", signal: ac.signal });
+    expect(cancelledRes.ok).toBe(false);
+    if (!cancelledRes.ok) {
+      expect(cancelledRes.error).toBeInstanceOf(NetworkError);
+      expect(cancelledRes.error.subtype).toBe("cancelled");
+    }
+    expect(ranAfterCancel).toBe(false);
+  });
+
+  it("P11 (R4d): binding paths must pass validation at every encoding depth", async () => {
+    // R4d: N-encoded path traversal (1..10 passes) always rejected
+    await forAll({ runs: 50, seed: 1111 }, async (rng) => {
+      const passes = rng.int(1, 10);
+      const rawPayload = rng.pick(["..", ".", "a/b", "a\\b", "x?y", "x#y", "bad\n"]);
+      let encoded = rawPayload;
+      for (let i = 0; i < passes; i++) {
+        encoded = encodeURIComponent(encoded);
+      }
+      expect(() =>
+        validateRemoteHttpBinding("t.trav", { method: "GET", path: `/api/${encoded}/tail` }),
+      ).toThrow();
+    });
+  });
+
+  it("P11 (R4a): invalidation during cache reads prevents obsolete 304 revalidation", async () => {
+    const raceStore = createMemoryStore();
+    let reqs = 0;
+    const raceCat = createHttpCatalog({
+      baseUrl: "https://gw-r4a.example",
+      cache: raceStore,
+      ttlMs: 60_000,
+      fetch: async (_u, init) => {
+        reqs++;
+        const inm = new Headers(init?.headers).get("if-none-match");
+        if (reqs === 1) {
+          return Response.json({ version: "v1", tools: [] }, { headers: { etag: '"e1"' } });
+        }
+        if (inm === '"e1"') {
+          return new Response(null, { status: 304, headers: { etag: '"e1"' } });
+        }
+        return Response.json({ version: "v2", tools: [] }, { headers: { etag: '"e2"' } });
+      },
+    });
+    const alice = { subject: "alice", token: "tok1" };
+    await raceCat.list(alice);
+    const pRefresh = raceCat.list(alice, { refresh: true });
+    await raceCat.invalidate!(alice);
+    await pRefresh;
+    const afterRace = await raceCat.list(alice);
+    expect(afterRace.version).toBe("v2");
+  });
+
+  it("P11 (R4b): transient failures and policy denials have different fallback behavior", async () => {
+    const alice = { subject: "alice", token: "tok1" };
+    let mode: "ok" | "policy" | "503" = "ok";
+    const policyCat = createHttpCatalog({
+      baseUrl: "https://gw-r4b.example",
+      ttlMs: 0,
+      staleOnError: true,
+      fetch: async () => {
+        if (mode === "ok") return Response.json({ version: "v1", tools: [] });
+        if (mode === "policy") {
+          return Response.json({ subtype: "policy_denied", message: "Suspended" }, { status: 403 });
+        }
+        return Response.json({ message: "down" }, { status: 503 });
+      },
+    });
+    expect((await policyCat.list(alice)).version).toBe("v1");
+    mode = "503";
+    expect((await policyCat.list(alice)).version).toBe("v1");
+    mode = "policy";
+    await expect(policyCat.list(alice)).rejects.toThrow(PolicyError);
+  });
+
+  it("P11 (R4c): a fresh catalog instance can invalidate all scopes of a subject", async () => {
+    await forAll({ runs: 15, seed: 1112 }, async (rng) => {
+      const sharedStore = createMemoryStore();
+      let serverVer = "v1";
+      const fetchCatalog = async () => Response.json({ version: serverVer, tools: [] });
+      const proc1 = createHttpCatalog({
+        baseUrl: "https://gw-r4c.example",
+        cache: sharedStore,
+        maxTrackedKeys: 16,
+        ttlMs: 60_000,
+        fetch: fetchCatalog,
+      });
+      const proc2 = createHttpCatalog({
+        baseUrl: "https://gw-r4c.example",
+        cache: sharedStore,
+        maxTrackedKeys: 16,
+        ttlMs: 60_000,
+        fetch: fetchCatalog,
+      });
+
+      const targetScopes = [`scope_${rng.string(ALNUM, 3, 6)}`, "tools.read"];
+      const targetAuth = { subject: "alice", token: "t_alice", scopes: targetScopes };
+      expect((await proc1.list(targetAuth)).version).toBe("v1");
+
+      // Exercise more subjects than the configured local tracking limit.
+      for (let i = 0; i < 20; i++) {
+        await proc1.list({ subject: `tenant_${i}`, token: `t_${i}` });
+      }
+      serverVer = "v2";
+      // Invalidate from proc1 -> proc1 MUST see v2
+      await proc1.invalidate!({ subject: "alice", token: "" });
+      expect((await proc1.list(targetAuth)).version).toBe("v2");
+
+      // Cross-process: proc2 (no prior reads) invalidates alice -> proc1 MUST see v3!
+      serverVer = "v3";
+      await proc2.invalidate!({ subject: "alice", token: "" });
+      expect((await proc1.list(targetAuth)).version).toBe("v3");
+    });
+  });
+
+  it("P11 (R4c): global invalidation fences late writes and preserves unrelated data", async () => {
+    {
+      const sharedStore = createMemoryStore({
+        "oauth:session:demo": { sessionId: "s1", accessToken: "keep-me" },
+      });
+      let ver = "v1";
+      let releaseSlowFetch!: () => void;
+      const slowGate = new Promise<void>((r) => {
+        releaseSlowFetch = r;
+      });
+      const proc1 = createHttpCatalog({
+        baseUrl: "https://gw-bcast.example",
+        cache: sharedStore,
+        ttlMs: 60_000,
+        fetch: async () => Response.json({ version: ver, tools: [] }),
+      });
+      const proc2 = createHttpCatalog({
+        baseUrl: "https://gw-bcast.example",
+        cache: sharedStore,
+        ttlMs: 60_000,
+        fetch: async () => {
+          const captured = ver;
+          await slowGate;
+          return Response.json({ version: captured, tools: [] });
+        },
+      });
+      const proc3 = createHttpCatalog({
+        baseUrl: "https://gw-bcast.example",
+        cache: sharedStore,
+        ttlMs: 60_000,
+        fetch: async () => Response.json({ version: ver, tools: [] }),
+      });
+
+      const slowInflight = proc2.list({ subject: "alice", token: "t1" });
+      await Bun.sleep(5);
+      ver = "v2";
+      await proc1.invalidate!();
+      // Shared OAuth session MUST remain intact (cache.clear() never called on caller-owned store)
+      expect(await sharedStore.get("oauth:session:demo")).toEqual({
+        sessionId: "s1",
+        accessToken: "keep-me",
+      });
+      // Even after proc2's stale v1 finishes writing back, proc3 sees the new gateway revision and fetches v2!
+      releaseSlowFetch();
+      await slowInflight;
+      const freshFromProc3 = await proc3.list({ subject: "alice", token: "t1" });
+      expect(freshFromProc3.version).toBe("v2");
+      expect(freshFromProc3.fromCache).toBe(false);
+    }
+  });
+
+  it("P12 (R5a): queued MemoryStore cancellations preserve FIFO and mutual exclusion", async () => {
+    // R5a: MemoryStore pre-aborted & queued abort isolation + FIFO mutual exclusion
+    await forAll({ runs: 20, seed: 1212 }, async (rng) => {
+      const store = createMemoryStore({ counter: { n: 0 } });
+      const preAc = new AbortController();
+      preAc.abort("pre");
+      let ranPre = false;
+      await expect(
+        store.transact(
+          "counter",
+          (tx) => {
+            ranPre = true;
+            tx.write({ n: 999 });
+          },
+          { signal: preAc.signal },
+        ),
+      ).rejects.toThrow(/cancelled/i);
+      expect(ranPre).toBe(false);
+
+      // Hold lock, queue N waiters, abort half of them promptly BEFORE releasing holder
+      let releaseHolder!: () => void;
+      const holderGate = new Promise<void>((r) => {
+        releaseHolder = r;
+      });
+      let activeCount = 0;
+      let maxConcurrent = 0;
+      const holder = store.transact("counter", async (tx) => {
+        activeCount++;
+        maxConcurrent = Math.max(maxConcurrent, activeCount);
+        await holderGate;
+        const cur = (tx.read() as { n: number }) ?? { n: 0 };
+        tx.write({ n: cur.n + 1 });
+        activeCount--;
+      });
+
+      const waiterCount = rng.int(3, 6);
+      const controllers: AbortController[] = [];
+      const shouldAbort: boolean[] = [];
+      const waiterPromises: Array<Promise<void>> = [];
+
+      for (let i = 0; i < waiterCount; i++) {
+        const ac = new AbortController();
+        const abortMe = rng.bool();
+        controllers.push(ac);
+        shouldAbort.push(abortMe);
+        waiterPromises.push(
+          store.transact(
+            "counter",
+            async (tx) => {
+              activeCount++;
+              maxConcurrent = Math.max(maxConcurrent, activeCount);
+              const cur = (tx.read() as { n: number }) ?? { n: 0 };
+              tx.write({ n: cur.n + 1 });
+              activeCount--;
+            },
+            { signal: ac.signal },
+          ),
+        );
+      }
+
+      // Abort chosen waiters while holder is STILL holding the lock — they MUST reject immediately!
+      for (let i = 0; i < waiterCount; i++) {
+        if (shouldAbort[i]) {
+          controllers[i]!.abort("cancel_waiter");
+          await expect(waiterPromises[i]!).rejects.toThrow(/cancelled/i);
+        }
+      }
+
+      releaseHolder();
+      await holder;
+      let expectedIncrements = 1;
+      for (let i = 0; i < waiterCount; i++) {
+        if (!shouldAbort[i]) {
+          await waiterPromises[i]!;
+          expectedIncrements++;
+        }
+      }
+      expect(maxConcurrent).toBe(1);
+      expect(await store.get("counter")).toEqual({ n: expectedIncrements });
+    });
+  });
+
+  it("P12 (R5b/R5c): SQLite observes deadlines and serializes across processes", async () => {
+    const lockDir = mkdtempSync(join(tmpdir(), "ai-kit-lock-p12-"));
+    try {
+      expect(
+        await withSqliteLock(lockDir, "trylock-free", () => "immediate", { timeoutMs: 0 }),
+      ).toBe("immediate");
+
+      let releaseHolder!: () => void;
+      const holderGate = new Promise<void>((r) => {
+        releaseHolder = r;
+      });
+      const holder = withSqliteLock(lockDir, "k1", async () => {
+        await holderGate;
+        return "held";
+      });
+      await Bun.sleep(10);
+
+      // Contended `timeoutMs: 0` rejects immediately with lock_timeout
+      await expect(
+        withSqliteLock(lockDir, "k1", async () => "never", { timeoutMs: 0 }),
+      ).rejects.toThrow(/acquire local lock/i);
+
+      // Queued timeout fires well before holder releases
+      const t0 = performance.now();
+      await expect(
+        withSqliteLock(lockDir, "k1", async () => "never", { timeoutMs: 25 }),
+      ).rejects.toThrow(/acquire local lock/i);
+      expect(performance.now() - t0).toBeLessThan(150);
+
+      // Queued AbortSignal rejects immediately while holder is still active
+      const ac = new AbortController();
+      const abortWaiter = withSqliteLock(lockDir, "k1", async () => "never", {
+        signal: ac.signal,
+      });
+      ac.abort("early");
+      await expect(abortWaiter).rejects.toThrow(/cancelled/i);
+
+      // Subsequent non-aborted waiter still proceeds once holder finishes
+      const nextWaiter = withSqliteLock(lockDir, "k1", async () => "ok");
+      releaseHolder();
+      expect(await holder).toBe("held");
+      expect(await nextWaiter).toBe("ok");
+
+      // R5c: Real cross-process mutual exclusion across two spawned Bun processes
+      const logFile = join(lockDir, "xproc.log");
+      const sqliteLockPath = join(import.meta.dir, "../../store/sqlite-lock.ts");
+      const worker = `
+        import { appendFileSync } from "node:fs";
+        import { withSqliteLock } from ${JSON.stringify(sqliteLockPath)};
+        await withSqliteLock(process.env.LOCK_DIR!, "xproc-key", async () => {
+          appendFileSync(process.env.LOG_FILE!, process.env.PROC_ID! + ":enter\\n");
+          await Bun.sleep(40);
+          appendFileSync(process.env.LOG_FILE!, process.env.PROC_ID! + ":exit\\n");
+        });
+      `;
+      const p1 = Bun.spawn(["bun", "-e", worker], {
+        env: { ...process.env, LOCK_DIR: lockDir, LOG_FILE: logFile, PROC_ID: "P1" },
+      });
+      const p2 = Bun.spawn(["bun", "-e", worker], {
+        env: { ...process.env, LOCK_DIR: lockDir, LOG_FILE: logFile, PROC_ID: "P2" },
+      });
+      const [c1, c2] = await Promise.all([p1.exited, p2.exited]);
+      expect(c1).toBe(0);
+      expect(c2).toBe(0);
+      const events = (await Bun.file(logFile).text()).trim().split("\n");
+      expect(events.length).toBe(4);
+      const serialized =
+        (events[0] === "P1:enter" && events[1] === "P1:exit") ||
+        (events[0] === "P2:enter" && events[1] === "P2:exit");
+      expect(serialized).toBe(true);
+    } finally {
+      rmSync(lockDir, { recursive: true, force: true });
+    }
+  });
+
+  it("P13 (R7): protocol headers are reserved and previews omit idempotency keys", async () => {
+    // R7a/R7b/R7c: Protocol headers forbidden, dryRun never sends Idempotency-Key, CTLs in idempotencyKey rejected
+    const forbiddenProtocolHeaders = [
+      "X-Dry-Run",
+      "x-dry-run",
+      "X-AI-Kit-Channel",
+      "X-Trace-Id",
+      "X-Catalog-Version",
+      "X-HTTP-Method-Override",
+      "X-Method-Override",
+      "X-Original-URL",
+      "X-Rewrite-URL",
+    ];
+    for (const h of forbiddenProtocolHeaders) {
+      expect(() => assertSafeIdempotencyHeader(h)).toThrow();
+    }
+    for (const badVal of [
+      "",
+      "   ",
+      "abc\r\nX-Evil: 1",
+      "abc\r\n",
+      "\r\nabc",
+      "\tabc",
+      "abc\u00a0",
+      "val\x00null",
+      "non\u2603ascii",
+    ]) {
+      expect(() => assertSafeHeaderValue(badVal, "idempotencyKey")).toThrow(ValidationError);
+    }
+
+    let capturedHeaders: Record<string, string> = {};
+    const writeCat: CatalogProvider = {
+      async list() {
+        return {
+          version: "v1",
+          fetchedAt: Date.now(),
+          tools: [
+            {
+              name: "orders.pay",
+              description: "Pay",
+              inputSchema: { type: "object", properties: {} },
+              policy: { mode: "write", dryRun: true, idempotency: "optional" },
+              source: "remote",
+            },
+          ],
+        };
+      },
+      async get() {
+        return (await this.list(null)).tools[0]!;
+      },
+      async search() {
+        return (await this.list(null)).tools;
+      },
+    };
+    const payRt = createRuntime({
+      baseUrl: "https://gw-r7.example",
+      catalog: writeCat,
+      fetch: async (_u, init) => {
+        capturedHeaders = Object.fromEntries(new Headers(init?.headers).entries());
+        return Response.json({ data: { ok: true } });
+      },
+    });
+    const dryPay = await payRt.invoke({ tool: "orders.pay", dryRun: true, idempotencyKey: "k1" });
+    expect(dryPay.ok).toBe(true);
+    expect(capturedHeaders["x-dry-run"]).toBe("true");
+    expect(capturedHeaders["idempotency-key"]).toBeUndefined();
+
+    const badIdemRes = await payRt.invoke({
+      tool: "orders.pay",
+      idempotencyKey: "bad\r\nheader",
+    });
+    expect(badIdemRes.ok).toBe(false);
+    if (!badIdemRes.ok) expect(badIdemRes.error).toBeInstanceOf(ValidationError);
+  });
+
+  it("P13 (R9): verifier recovery and response limits", async () => {
+    expect(() =>
+      createIntrospectionVerifier({ introspectionEndpoint: "http://remote.insecure.example/i" }),
+    ).toThrow();
+    expect(() =>
+      createJwksBearerVerifier({
+        jwksUri: "http://remote.insecure.example/jwks",
+        issuer: "https://as.example",
+      }),
+    ).toThrow();
+    expect(() =>
+      createJwksBearerVerifier({
+        jwksUri: "https://as.example/jwks",
+        issuer: "http://remote.insecure.example",
+      }),
+    ).toThrow();
+
+    const ec1 = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
+      "sign",
+      "verify",
+    ])) as CryptoKeyPair;
+    const ec2 = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
+      "sign",
+      "verify",
+    ])) as CryptoKeyPair;
+    const jwk1 = {
+      ...(await crypto.subtle.exportKey("jwk", ec1.publicKey)),
+      kid: "k1",
+      use: "sig",
+      alg: "ES256",
+    };
+    const jwk2 = {
+      ...(await crypto.subtle.exportKey("jwk", ec2.publicKey)),
+      kid: "k2",
+      use: "sig",
+      alg: "ES256",
+    };
+    const signEc = async (priv: CryptoKey, hdr: Record<string, unknown>) => {
+      const h = Buffer.from(JSON.stringify(hdr)).toString("base64url");
+      const p = Buffer.from(
+        JSON.stringify({
+          iss: "https://as-r9.example",
+          sub: "alice",
+          exp: Math.floor(Date.now() / 1000) + 300,
+        }),
+      ).toString("base64url");
+      const sig = new Uint8Array(
+        await crypto.subtle.sign(
+          { name: "ECDSA", hash: "SHA-256" },
+          priv,
+          new TextEncoder().encode(`${h}.${p}`),
+        ),
+      );
+      return `${h}.${p}.${Buffer.from(sig).toString("base64url")}`;
+    };
+    let jwksCalls = 0;
+    const recoveryVerifier = createJwksBearerVerifier({
+      jwksUri: "https://as-r9.example/jwks.json",
+      issuer: "https://as-r9.example",
+      jwksRefreshCooldownMs: 60_000,
+      fetch: async () => {
+        jwksCalls++;
+        if (jwksCalls === 1) return Response.json({ keys: [jwk1] });
+        if (jwksCalls === 2) return new Response("unavailable", { status: 503 });
+        return Response.json({ keys: [jwk1, jwk2] });
+      },
+    });
+    const jwt1 = await signEc(ec1.privateKey, { alg: "ES256", kid: "k1" });
+    const jwt2 = await signEc(ec2.privateKey, { alg: "ES256", kid: "k2" });
+    expect((await recoveryVerifier(jwt1))?.subject).toBe("alice");
+    // Transient 503 throws (mapped to HTTP 503) and MUST NOT poison cooldown for recovery!
+    await expect(recoveryVerifier(jwt2)).rejects.toThrow(ApiError);
+    expect((await recoveryVerifier(jwt2))?.subject).toBe("alice");
+    // RFC 7515 `crit` extension rejected
+    const jwtCrit = await signEc(ec1.privateKey, {
+      alg: "ES256",
+      kid: "k1",
+      crit: ["ext"],
+      ext: true,
+    });
+    expect(await recoveryVerifier(jwtCrit)).toBeNull();
+
+    // Oversized introspection response preserves non-retryable `response_too_large`
+    const bigIntrospect = createIntrospectionVerifier({
+      introspectionEndpoint: "https://as-r9.example/introspect",
+      fetch: async () => new Response("x".repeat(600 * 1024), { status: 200 }),
+    });
+    try {
+      await bigIntrospect("tok");
+      expect.unreachable("Expected response_too_large");
+    } catch (err) {
+      expect(err).toBeInstanceOf(NetworkError);
+      expect((err as NetworkError).subtype).toBe("response_too_large");
+      expect((err as NetworkError).retryable).toBe(false);
+    }
+  });
+
+  it("P13 (R11): hybrid precedence, pre-abort, and cold catalog misses", async () => {
+    const localPing = defineTool({
+      name: "ping",
+      description: "Local ping",
+      requireAuth: false,
+      async run() {
+        return { data: { from: "local" } };
+      },
+    });
+    let coldFetches = 0;
+    const hybridCat = createHttpCatalog({
+      baseUrl: "https://gw-r11.example",
+      fetch: async () => {
+        coldFetches++;
+        return Response.json({
+          version: "v1",
+          tools: [
+            {
+              name: "ping",
+              description: "Remote ping",
+              inputSchema: { type: "object", properties: {} },
+              policy: { mode: "read" },
+            },
+          ],
+        });
+      },
+    });
+    const hybridRt = createRuntime({
+      baseUrl: "https://gw-r11.example",
+      tools: [localPing],
+      catalog: hybridCat,
+      invoker: {
+        async invoke() {
+          return { data: { from: "remote" } };
+        },
+      },
+    });
+    // Cold-cache unknown tool executes EXACTLY 1 catalog HTTP call (no double fetch)
+    const missingRes = await hybridRt.invoke({ tool: "does.not.exist" });
+    expect(missingRes.ok).toBe(false);
+    expect(coldFetches).toBe(1);
+
+    // Online Hybrid precedence: remote wins consistently across listTools, describeTool, and invoke
+    expect((await hybridRt.listTools()).tools[0]?.source).toBe("remote");
+    expect((await hybridRt.describeTool("ping"))?.source).toBe("remote");
+    const invPing = await hybridRt.invoke({ tool: "ping" });
+    expect(invPing.ok).toBe(true);
+    if (invPing.ok) expect(invPing.data).toEqual({ from: "remote" });
+
+    // Pre-aborted signal MUST NOT execute offline local tool
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const abortedLocal = await createRuntime({ tools: [localPing] }).invoke({
+      tool: "ping",
+      signal: preAborted.signal,
+    });
+    expect(abortedLocal.ok).toBe(false);
+    if (!abortedLocal.ok) expect(abortedLocal.error.subtype).toBe("cancelled");
+  });
+
+  it("P13 (R12): REST requires own scalar parameters and redacts previews", async () => {
+    const restCat: CatalogProvider = {
+      async list() {
+        return {
+          version: "v1",
+          fetchedAt: Date.now(),
+          tools: [
+            {
+              name: "proto.get",
+              description: "Proto",
+              inputSchema: { type: "object", properties: {} },
+              policy: { mode: "read" },
+              source: "remote",
+              http: { method: "GET", path: "/items/{toString}" },
+            },
+            {
+              name: "secret.del",
+              description: "Del",
+              inputSchema: { type: "object", properties: { apiKey: {} } },
+              policy: { mode: "write", dryRun: true, sensitiveFields: ["/apiKey"] },
+              source: "remote",
+              http: { method: "DELETE", path: "/keys/{apiKey}" },
+            },
+          ],
+        };
+      },
+      async get(n) {
+        return (await this.list(null)).tools.find((t) => t.name === n) ?? null;
+      },
+      async search() {
+        return (await this.list(null)).tools;
+      },
+    };
+    const restRt = createRuntime({
+      baseUrl: "https://api-r12.example",
+      catalog: restCat,
+      fetch: async () => Response.json({ ok: true }),
+    });
+    const protoRes = await restRt.invoke({ tool: "proto.get", input: {} });
+    expect(protoRes.ok).toBe(false);
+    if (!protoRes.ok) expect(protoRes.error.subtype).toBe("missing_path_param");
+
+    const nonScalarRes = await restRt.invoke({
+      tool: "secret.del",
+      input: { apiKey: { nested: 1 } },
+      dryRun: true,
+    });
+    expect(nonScalarRes.ok).toBe(false);
+    if (!nonScalarRes.ok) expect(nonScalarRes.error.subtype).toBe("invalid_path_param");
+
+    const redactedRestDry = await restRt.invoke({
+      tool: "secret.del",
+      input: { apiKey: "RAW_KEY_999" },
+      dryRun: true,
+    });
+    expect(redactedRestDry.ok).toBe(true);
+    if (redactedRestDry.ok) {
+      expect(JSON.stringify(redactedRestDry.data)).not.toContain("RAW_KEY_999");
+      expect((redactedRestDry.data as { preview: { path: string } }).preview.path).toBe(
+        "/keys/[REDACTED]",
+      );
+    }
+  });
+
+  it("P13 (R14): schema references, structural equality and shared input objects", async () => {
+    await expect(
+      validateToolInput(
+        {
+          $defs: { S: { type: "string" } },
+          properties: { x: { $ref: "#/$defs/S", minLength: 5 } },
+        },
+        { x: "ab" },
+      ),
+    ).rejects.toThrow(ValidationError);
+    await expect(
+      validateToolInput(
+        { $defs: { Loop: { $ref: "#/$defs/Loop" } }, properties: { x: { $ref: "#/$defs/Loop" } } },
+        { x: "anything" },
+      ),
+    ).rejects.toThrow(ValidationError);
+    await expect(
+      validateToolInput({ properties: { x: { $ref: "#/$defs/Missing" } } }, { x: 1 }),
+    ).rejects.toThrow(ValidationError);
+
+    expect(
+      await validateToolInput(
+        {
+          type: "object",
+          properties: { cfg: { enum: [{ a: 1, b: [2, 3] }] }, zero: { const: 0 } },
+        },
+        { cfg: { b: [2, 3], a: 1 }, zero: -0 },
+      ),
+    ).toEqual({ cfg: { b: [2, 3], a: 1 }, zero: -0 });
+
+    for (const nonPlain of [new Date(), /re/, new Map(), new Set(), new Uint8Array(2)]) {
+      expect(isPlainRecord(nonPlain)).toBe(false);
+    }
+
+    const shared = { secret: "s", fn: () => {} };
+    const dag = redactSensitive({ a: shared, b: shared }, ["/a/secret"]) as {
+      a: { secret: string };
+      b: { secret: string; fn: string };
+    };
+    expect(dag.a.secret).toBe("[REDACTED]");
+    expect(dag.b).toEqual({ secret: "s", fn: "[Function]" });
   });
 });

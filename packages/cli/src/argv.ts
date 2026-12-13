@@ -2,13 +2,26 @@ import { readFileSync, statSync } from "node:fs";
 import { ValidationError } from "@ai-kit/core/errors";
 import {
   isPlainRecord,
+  matchesJsonSchema,
   parseSafeJson,
+  schemasAtValue,
   type JsonSchema,
   type ToolDescriptor,
-} from "@ai-kit/core/tool";
+} from "@ai-kit/core/tool-contract";
 
 const MAX_INPUT_FILE_BYTES = 1024 * 1024;
 const NEGATIVE_NUMBER = /^-\d+(?:\.\d+)?$/;
+const BUILT_INS = new Set(["auth", "tools", "describe", "mcp"]);
+const FRAMEWORK_FLAGS = new Set([
+  "help",
+  "json",
+  "no-json",
+  "input",
+  "input-file",
+  "dry-run",
+  "yes",
+  "idempotency-key",
+]);
 
 export interface GlobalFlags {
   format?: "json" | "human";
@@ -62,6 +75,12 @@ export function parseGlobalFlags(argv: readonly string[]): GlobalFlags {
   return { format, help, version, rest };
 }
 
+/** Show a spelling that the CLI can actually route, even for a built-in name. */
+export function toolCommand(name: string): string {
+  if (BUILT_INS.has(name)) return "--tool " + name;
+  return BUILT_INS.has(name.split(".", 1)[0]!) ? name : name.replaceAll(".", " ");
+}
+
 /**
  * Match a tool route of arbitrary depth:
  * - Explicit dot syntax (`orders.items.list`) matches directly when first token contains `.`.
@@ -76,6 +95,10 @@ export function matchToolRoute(
   const byName = new Map(tools.map((t) => [t.name, t]));
 
   const first = tokens[0]!;
+  if (first === "--tool") {
+    const exact = byName.get(tokens[1] ?? "");
+    return exact ? { tool: exact, remaining: tokens.slice(2) } : null;
+  }
   if (!first.startsWith("-") && first.includes(".")) {
     const direct = byName.get(first);
     if (direct) return { tool: direct, remaining: tokens.slice(1) };
@@ -94,6 +117,41 @@ export function matchToolRoute(
   return null;
 }
 
+/** Only unconditional declarations can make a flag required across all variants. */
+export function toolFields(root: JsonSchema) {
+  const properties: Record<string, unknown> = Object.create(null);
+  const required = new Set<string>();
+  for (const node of schemasAtValue(root, root, false)) {
+    if (Array.isArray(node.required)) {
+      for (const name of node.required) if (typeof name === "string") required.add(name);
+    }
+    if (!isPlainRecord(node.properties)) continue;
+    for (const [name, schema] of Object.entries(node.properties)) {
+      properties[name] = Object.hasOwn(properties, name)
+        ? { allOf: [properties[name], schema] }
+        : schema;
+    }
+  }
+  return { properties, required };
+}
+
+/** Exact property names win. A generated alias must identify just one field, in any schema order. */
+export function toolFlagBindings(properties: Record<string, unknown>) {
+  const flags = new Map<string, { name: string; schema: JsonSchema } | null>();
+  for (const [name, schema] of Object.entries(properties)) {
+    if (!isPlainRecord(schema) || !name || name.includes("=") || FRAMEWORK_FLAGS.has(name))
+      continue;
+    const field = { name, schema };
+    flags.set(name, field);
+    const alias = toKebabCase(name);
+    if (!FRAMEWORK_FLAGS.has(alias) && !Object.hasOwn(properties, alias)) {
+      // Keep an ambiguous alias reserved so it cannot be mistaken for a negated boolean.
+      flags.set(alias, flags.has(alias) ? null : field);
+    }
+  }
+  return flags;
+}
+
 /** Parse tool-specific flags, positional args, WritePolicy flags, or complete JSON document input. */
 export async function parseToolArguments(
   tool: ToolDescriptor,
@@ -108,14 +166,8 @@ export async function parseToolArguments(
   let inputFile: string | undefined;
   let help = false;
 
-  const properties = isPlainRecord(tool.inputSchema.properties) ? tool.inputSchema.properties : {};
-  const flagToProp = new Map<string, { name: string; schema: JsonSchema }>();
-  for (const [propName, propSchema] of Object.entries(properties)) {
-    if (isPlainRecord(propSchema)) {
-      flagToProp.set(toKebabCase(propName), { name: propName, schema: propSchema });
-      flagToProp.set(propName, { name: propName, schema: propSchema });
-    }
-  }
+  const { properties } = toolFields(tool.inputSchema);
+  const flagToProp = toolFlagBindings(properties);
 
   const rawOptions: Record<string, unknown> = Object.create(null);
   const positionals: string[] = [];
@@ -192,7 +244,10 @@ export async function parseToolArguments(
 
     if (!flagToProp.has(flag) && flag.startsWith("no-") && inline === undefined) {
       const positive = flagToProp.get(flag.slice(3));
-      if (positive && schemaPrimaryType(positive.schema) === "boolean") {
+      if (
+        positive &&
+        inspectFlagSchema(positive.schema, tool.inputSchema).types.includes("boolean")
+      ) {
         rawOptions[positive.name] = false;
         continue;
       }
@@ -208,9 +263,15 @@ export async function parseToolArguments(
       });
     }
 
-    const kind = schemaPrimaryType(prop.schema);
-    if (kind === "boolean") {
-      rawOptions[prop.name] = inline === undefined ? true : parseBool(inline, `--${flag}`);
+    const schema = inspectFlagSchema(prop.schema, tool.inputSchema);
+    const next = argv[i + 1];
+    const hasValue = next !== undefined && (!next.startsWith("-") || NEGATIVE_NUMBER.test(next));
+    if (
+      inline === undefined &&
+      schema.types.includes("boolean") &&
+      (schema.types.length === 1 || !hasValue)
+    ) {
+      rawOptions[prop.name] = true;
       continue;
     }
 
@@ -218,7 +279,7 @@ export async function parseToolArguments(
     if (val === undefined || (inline === undefined && val.startsWith("--"))) {
       throw missingFlagValue(`--${flag}`);
     }
-    assignCoercedOption(rawOptions, prop.name, val, prop.schema, `--${flag}`);
+    assignCoercedOption(rawOptions, prop.name, val, schema, `--${flag}`);
   }
 
   if (help) {
@@ -270,7 +331,13 @@ export async function parseToolArguments(
   for (let i = 0; i < positionals.length; i++) {
     const fieldName = posFields[i]!;
     const propSchema = isPlainRecord(properties[fieldName]) ? properties[fieldName] : {};
-    assignCoercedOption(rawOptions, fieldName, positionals[i]!, propSchema, fieldName);
+    assignCoercedOption(
+      rawOptions,
+      fieldName,
+      positionals[i]!,
+      inspectFlagSchema(propSchema, tool.inputSchema),
+      fieldName,
+    );
   }
 
   return { input: rawOptions, dryRun, confirmed, idempotencyKey, help: false };
@@ -309,18 +376,49 @@ function assignCoercedOption(
   target: Record<string, unknown>,
   name: string,
   raw: string,
-  schema: JsonSchema,
+  schema: FlagSchema,
   label: string,
 ): void {
-  const kind = schemaPrimaryType(schema);
-  if (kind === "array") {
-    const itemSchema = isPlainRecord(schema.items) ? schema.items : {};
+  if (schema.types.length === 1 && schema.types[0] === "array") {
+    const items = inspectFlagSchema({ anyOf: schema.items }, schema.root);
     const list = (target[name] as unknown[] | undefined) ?? [];
-    list.push(coerceScalar(raw, schemaPrimaryType(itemSchema), label));
+    list.push(coerceForSchema(raw, items, label));
     target[name] = list;
     return;
   }
-  target[name] = coerceScalar(raw, kind, label);
+  target[name] = coerceForSchema(raw, schema, label);
+}
+
+function coerceForSchema(raw: string, { types, root, schema }: FlagSchema, label: string): unknown {
+  const allowsString = types.includes("string");
+  // A valid string ID must not lose leading zeros or integer precision.
+  if (allowsString && types.length > 1 && /^[+-]?\d+$/.test(raw)) {
+    const num = Number(raw);
+    if (
+      (!Number.isSafeInteger(num) || String(num) !== raw) &&
+      matchesJsonSchema(root, schema, raw)
+    ) {
+      return raw;
+    }
+  }
+  let firstError: unknown;
+  let firstValue: unknown;
+  for (const kind of types) {
+    if (kind === "string") continue;
+    let value: unknown;
+    try {
+      value = coerceScalar(raw, kind, label);
+    } catch (err) {
+      firstError ??= err;
+      continue;
+    }
+    if (types.length === 1 || matchesJsonSchema(root, schema, value)) return value;
+    firstValue ??= value;
+  }
+  if (types.length === 0 || allowsString) return raw;
+  // Leave final constraint diagnostics to the runtime for syntactically valid input.
+  if (firstValue !== undefined) return firstValue;
+  throw firstError;
 }
 
 function coerceScalar(raw: string, kind: string, label: string): unknown {
@@ -344,31 +442,62 @@ function coerceScalar(raw: string, kind: string, label: string): unknown {
     return num;
   }
   if (kind === "object") {
-    return parseSafeJson(raw);
+    const parsed = parseSafeJson(raw);
+    if (!isPlainRecord(parsed)) {
+      throw new ValidationError({
+        subtype: "invalid_json",
+        message: `${label} must be a JSON object`,
+        details: { param: label },
+      });
+    }
+    return parsed;
+  }
+  if (kind === "array") {
+    const parsed = parseSafeJson(raw);
+    if (!Array.isArray(parsed)) {
+      throw new ValidationError({
+        subtype: "invalid_json",
+        message: `${label} must be a JSON array`,
+        details: { param: label },
+      });
+    }
+    return parsed;
   }
   return raw;
 }
 
-export function schemaPrimaryType(schema: JsonSchema): string {
-  if (typeof schema.type === "string") return schema.type;
-  if (Array.isArray(schema.type)) {
-    const nonNull = schema.type.find((t) => t !== "null");
-    if (typeof nonNull === "string") return nonNull;
-  }
-  const union = Array.isArray(schema.anyOf)
-    ? schema.anyOf
-    : Array.isArray(schema.oneOf)
-      ? schema.oneOf
-      : undefined;
-  if (union) {
-    for (const item of union) {
-      if (isPlainRecord(item) && item.type !== "null") return schemaPrimaryType(item);
-    }
-  }
-  return "string";
+interface FlagSchema {
+  root: JsonSchema;
+  schema: JsonSchema;
+  types: string[];
+  items: JsonSchema[];
+  nullable: boolean;
 }
 
-function parseBool(value: string, label: string): boolean {
+/** Keep flag parsing and help on the same union branches, including nested array item schemas. */
+export function inspectFlagSchema(schema: JsonSchema, root: JsonSchema): FlagSchema {
+  const types = new Set<string>();
+  const items: JsonSchema[] = [];
+  for (const node of schemasAtValue(root, schema)) {
+    for (const type of Array.isArray(node.type) ? node.type : [node.type]) {
+      if (typeof type === "string") types.add(type);
+    }
+    if (node.type === undefined) {
+      const literals = Object.hasOwn(node, "const") ? [node.const] : node.enum;
+      if (Array.isArray(literals)) {
+        for (const value of literals) {
+          if (value === null) types.add("null");
+          else if (typeof value !== "object") types.add(typeof value);
+        }
+      }
+    }
+    if (isPlainRecord(node.items)) items.push(node.items);
+  }
+  const nullable = types.delete("null");
+  return { root, schema, types: [...types], items, nullable };
+}
+
+export function parseBool(value: string, label: string): boolean {
   if (value === "true" || value === "1") return true;
   if (value === "false" || value === "0") return false;
   throw new ValidationError({

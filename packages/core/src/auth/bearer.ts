@@ -8,6 +8,7 @@ import {
 } from "../http/client.js";
 import { isPlainRecord } from "../tool/validate.js";
 import type { AuthIdentity } from "../tool/types.js";
+import { assertSafeOAuthUrl } from "./metadata.js";
 import type { AuthResolver } from "./types.js";
 
 const MAX_AUTH_BODY_BYTES = 512 * 1024;
@@ -62,6 +63,10 @@ export interface IntrospectionVerifierOptions {
 export function createIntrospectionVerifier(
   options: IntrospectionVerifierOptions,
 ): BearerTokenVerifier {
+  const introspectionEndpoint = assertSafeOAuthUrl(
+    options.introspectionEndpoint,
+    "introspectionEndpoint",
+  );
   const fetchImpl = options.fetch ?? globalThis.fetch;
   const timeoutMs = options.timeoutMs ?? 10_000;
   validateTimeoutMs(timeoutMs);
@@ -108,15 +113,16 @@ export function createIntrospectionVerifier(
       let res: Response;
       let bytes: Uint8Array;
       try {
-        res = await fetchImpl(options.introspectionEndpoint, {
+        res = await fetchImpl(introspectionEndpoint, {
           method: "POST",
           headers,
           body: form.toString(),
           signal: deadline,
           redirect: "error",
         });
-        bytes = await readBoundedResponseBytes(res, MAX_AUTH_BODY_BYTES);
+        bytes = await readBoundedResponseBytes(res, MAX_AUTH_BODY_BYTES, deadline);
       } catch (cause) {
+        if (cause instanceof NetworkError) throw cause;
         throw new NetworkError({
           subtype: deadline.aborted ? "timeout" : "introspection_network_error",
           message: deadline.aborted
@@ -214,21 +220,28 @@ interface JwkEntry {
  * Eliminates per-request introspection RTT on high-throughput Remote MCP servers.
  */
 export function createJwksBearerVerifier(options: JwksVerifierOptions): BearerTokenVerifier {
+  const jwksUri = assertSafeOAuthUrl(options.jwksUri, "jwksUri");
+  const expectedIssuer = assertSafeOAuthUrl(options.issuer, "issuer").replace(/\/+$/, "");
   const fetchImpl = options.fetch ?? globalThis.fetch;
-  const expectedIssuer = options.issuer.replace(/\/+$/, "");
   const jwksTtlMs = options.jwksCacheTtlMs ?? 300_000;
   const refreshCooldownMs = Math.max(0, options.jwksRefreshCooldownMs ?? 15_000);
   const timeoutMs = options.timeoutMs ?? 10_000;
   validateTimeoutMs(timeoutMs);
 
-  let cachedKeys: { fetchedAt: number; keys: JwkEntry[] } | null = null;
-  let lastForcedRefreshAt = 0;
-  let jwksInflight: Promise<JwkEntry[]> | null = null;
+  interface CachedJwks {
+    fetchedAt: number;
+    keys: JwkEntry[];
+    importedKeys: Map<string, Promise<CryptoKey | null>>;
+  }
 
-  async function loadKeys(forceRefresh = false): Promise<{ keys: JwkEntry[]; fetched: boolean }> {
+  let cachedKeys: CachedJwks | null = null;
+  let lastForcedRefreshAt = 0;
+  let jwksInflight: Promise<CachedJwks> | null = null;
+
+  async function loadKeys(forceRefresh = false): Promise<{ jwks: CachedJwks; fetched: boolean }> {
     const now = Date.now();
     if (!forceRefresh && cachedKeys && now - cachedKeys.fetchedAt < jwksTtlMs) {
-      return { keys: cachedKeys.keys, fetched: false };
+      return { jwks: cachedKeys, fetched: false };
     }
     if (
       forceRefresh &&
@@ -236,29 +249,28 @@ export function createJwksBearerVerifier(options: JwksVerifierOptions): BearerTo
       refreshCooldownMs > 0 &&
       now - lastForcedRefreshAt < refreshCooldownMs
     ) {
-      return { keys: cachedKeys.keys, fetched: false };
+      return { jwks: cachedKeys, fetched: false };
     }
     if (jwksInflight) {
-      const keys = await jwksInflight;
-      return { keys, fetched: true };
-    }
-    if (forceRefresh) {
-      lastForcedRefreshAt = now;
+      const jwks = await jwksInflight;
+      return { jwks, fetched: true };
     }
 
-    jwksInflight = (async () => {
+    const isForced = forceRefresh;
+    jwksInflight = (async (): Promise<CachedJwks> => {
       const deadline = AbortSignal.timeout(timeoutMs);
       let res: Response;
       let bytes: Uint8Array;
       try {
-        res = await fetchImpl(options.jwksUri, {
+        res = await fetchImpl(jwksUri, {
           method: "GET",
           headers: { accept: "application/json" },
           signal: deadline,
           redirect: "error",
         });
-        bytes = await readBoundedResponseBytes(res, MAX_AUTH_BODY_BYTES);
+        bytes = await readBoundedResponseBytes(res, MAX_AUTH_BODY_BYTES, deadline);
       } catch (cause) {
+        if (cause instanceof NetworkError) throw cause;
         throw new NetworkError({
           subtype: deadline.aborted ? "timeout" : "jwks_network_error",
           message: "Failed to fetch JWKS",
@@ -297,14 +309,39 @@ export function createJwksBearerVerifier(options: JwksVerifierOptions): BearerTo
       const keys = doc.keys.filter(
         (k): k is JwkEntry => isPlainRecord(k) && typeof k.kty === "string",
       );
-      cachedKeys = { fetchedAt: Date.now(), keys };
-      return keys;
+      const loadedAt = Date.now();
+      const next: CachedJwks = { fetchedAt: loadedAt, keys, importedKeys: new Map() };
+      cachedKeys = next;
+      // Record forced-refresh cooldown ONLY after a successful fetch so transient JWKS outages never poison recovery.
+      if (isForced) {
+        lastForcedRefreshAt = loadedAt;
+      }
+      return next;
     })().finally(() => {
       jwksInflight = null;
     });
 
-    const keys = await jwksInflight;
-    return { keys, fetched: true };
+    const jwks = await jwksInflight;
+    return { jwks, fetched: true };
+  }
+
+  function getImportedKey(
+    jwks: CachedJwks,
+    alg: "RS256" | "ES256",
+    keyIndex: number,
+  ): Promise<CryptoKey | null> {
+    const cacheKey = `${alg}:${keyIndex}`;
+    let pending = jwks.importedKeys.get(cacheKey);
+    if (!pending) {
+      const jwk = jwks.keys[keyIndex]!;
+      const importAlg =
+        alg === "RS256"
+          ? { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }
+          : { name: "ECDSA", namedCurve: "P-256" };
+      pending = crypto.subtle.importKey("jwk", jwk, importAlg, false, ["verify"]).catch(() => null);
+      jwks.importedKeys.set(cacheKey, pending);
+    }
+    return pending;
   }
 
   return async (token: string, signal?: AbortSignal): Promise<AuthIdentity | null> => {
@@ -324,6 +361,9 @@ export function createJwksBearerVerifier(options: JwksVerifierOptions): BearerTo
     if (!isPlainRecord(rawHeader) || !isPlainRecord(rawPayload)) return null;
     const header = rawHeader;
     const payload = rawPayload;
+
+    // RFC 7515 §4.1.11: Reject JWS carrying critical header extensions not understood by this verifier.
+    if (header.crit !== undefined) return null;
 
     const alg = typeof header.alg === "string" ? header.alg : "";
     if (alg !== "RS256" && alg !== "ES256") return null;
@@ -353,21 +393,22 @@ export function createJwksBearerVerifier(options: JwksVerifierOptions): BearerTo
 
     assertNotAborted(signal);
     let loaded = await raceCallerSignal(loadKeys(false), signal);
-    let candidates = findMatchingJwks(loaded.keys, alg, kid);
-    if (candidates.length === 0 && !loaded.fetched) {
+    let candidateIndices = findMatchingJwkIndices(loaded.jwks.keys, alg, kid);
+    if (candidateIndices.length === 0 && !loaded.fetched) {
       assertNotAborted(signal);
       loaded = await raceCallerSignal(loadKeys(true), signal);
-      candidates = findMatchingJwks(loaded.keys, alg, kid);
+      candidateIndices = findMatchingJwkIndices(loaded.jwks.keys, alg, kid);
     }
-    if (candidates.length === 0) return null;
+    if (candidateIndices.length === 0) return null;
 
     const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
     const sigBytes = Buffer.from(sigB64, "base64url");
     const sigCopy = new Uint8Array(sigBytes.byteLength);
     sigCopy.set(sigBytes);
 
-    for (const candidate of candidates) {
-      if (await verifyJwtSignature(alg, candidate, signingInput, sigCopy)) {
+    for (const idx of candidateIndices) {
+      const cryptoKey = await getImportedKey(loaded.jwks, alg, idx);
+      if (cryptoKey && (await verifyJwtWithKey(alg, cryptoKey, signingInput, sigCopy))) {
         return identity;
       }
     }
@@ -376,8 +417,9 @@ export function createJwksBearerVerifier(options: JwksVerifierOptions): BearerTo
       assertNotAborted(signal);
       const refreshed = await raceCallerSignal(loadKeys(true), signal);
       if (refreshed.fetched) {
-        for (const candidate of findMatchingJwks(refreshed.keys, alg, kid)) {
-          if (await verifyJwtSignature(alg, candidate, signingInput, sigCopy)) {
+        for (const idx of findMatchingJwkIndices(refreshed.jwks.keys, alg, kid)) {
+          const cryptoKey = await getImportedKey(refreshed.jwks, alg, idx);
+          if (cryptoKey && (await verifyJwtWithKey(alg, cryptoKey, signingInput, sigCopy))) {
             return identity;
           }
         }
@@ -388,14 +430,15 @@ export function createJwksBearerVerifier(options: JwksVerifierOptions): BearerTo
   };
 }
 
-function findMatchingJwks(
+function findMatchingJwkIndices(
   keys: readonly JwkEntry[],
   alg: "RS256" | "ES256",
   kid?: string,
-): JwkEntry[] {
+): number[] {
   const expectedKty = alg === "RS256" ? "RSA" : "EC";
-  const matches: JwkEntry[] = [];
-  for (const key of keys) {
+  const matches: number[] = [];
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i]!;
     if (key.kty !== expectedKty) continue;
     if (key.use !== undefined && key.use !== "sig") continue;
     if (key.alg !== undefined && key.alg !== alg) continue;
@@ -407,24 +450,19 @@ function findMatchingJwks(
       continue;
     }
     if (kid !== undefined && key.kid !== kid) continue;
-    matches.push(key);
+    matches.push(i);
   }
   return matches;
 }
 
-async function verifyJwtSignature(
+async function verifyJwtWithKey(
   alg: "RS256" | "ES256",
-  jwk: JwkEntry,
+  cryptoKey: CryptoKey,
   data: Uint8Array<ArrayBuffer>,
   signature: Uint8Array<ArrayBuffer>,
 ): Promise<boolean> {
   try {
-    const importAlg =
-      alg === "RS256"
-        ? { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }
-        : { name: "ECDSA", namedCurve: "P-256" };
     const verifyAlg = alg === "RS256" ? "RSASSA-PKCS1-v1_5" : { name: "ECDSA", hash: "SHA-256" };
-    const cryptoKey = await crypto.subtle.importKey("jwk", jwk, importAlg, false, ["verify"]);
     return await crypto.subtle.verify(verifyAlg, cryptoKey, signature, data);
   } catch {
     return false;

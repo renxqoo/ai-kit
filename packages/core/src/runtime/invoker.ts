@@ -1,6 +1,5 @@
-import { validateRemoteHttpBinding } from "../catalog/http-catalog.js";
 import { InternalError, ValidationError } from "../errors/index.js";
-import { isStructuredData } from "../tool/define.js";
+import { hasControlChars, isStructuredData, validateRemoteHttpBinding } from "../tool/contract.js";
 import { redactSensitive } from "../tool/redact.js";
 import { isPlainRecord } from "../tool/validate.js";
 import type { ToolDescriptor, ToolMeta, ToolOutput } from "../tool/types.js";
@@ -56,27 +55,56 @@ async function invokeDeclarativeRest(
   // Always validate binding defensively even for custom CatalogProvider implementations.
   const binding = validateRemoteHttpBinding(tool.name, tool.http);
   const consumed = new Set<string>();
+  const sensitive = tool.policy.mode === "write" ? tool.policy.sensitiveFields : undefined;
+  const sensitiveRootKeys = new Set(
+    (sensitive ?? [])
+      .filter((p) => p.startsWith("/") && !p.slice(1).includes("/"))
+      .map((p) => p.slice(1).replace(/~1/g, "/").replace(/~0/g, "~")),
+  );
 
-  const path = binding.path.replace(/\{([a-zA-Z0-9_.-]+)\}/g, (_match, key: string) => {
-    consumed.add(key);
-    const val = input[key];
-    if (val === undefined || val === null) {
-      throw new ValidationError({
-        subtype: "missing_path_param",
-        message: `Missing required path parameter "${key}" for tool "${tool.name}"`,
-        details: { param: key },
-      });
-    }
-    const str = String(val);
-    if (!str || str === "." || str === ".." || str.includes("/") || str.includes("\\")) {
-      throw new ValidationError({
-        subtype: "invalid_path_param",
-        message: `Invalid path parameter "${key}" for tool "${tool.name}"`,
-        details: { param: key },
-      });
-    }
-    return encodeURIComponent(str);
-  });
+  const substitutePath = (redactSensitiveParams: boolean) =>
+    binding.path.replace(/\{([a-zA-Z0-9_.-]+)\}/g, (_match, key: string) => {
+      consumed.add(key);
+      const val = Object.hasOwn(input, key) ? input[key] : undefined;
+      if (val === undefined || val === null) {
+        throw new ValidationError({
+          subtype: "missing_path_param",
+          message: `Missing required path parameter "${key}" for tool "${tool.name}"`,
+          details: { param: key },
+        });
+      }
+      if (typeof val !== "string" && typeof val !== "number" && typeof val !== "boolean") {
+        throw new ValidationError({
+          subtype: "invalid_path_param",
+          message: `Path parameter "${key}" for tool "${tool.name}" must be a scalar value`,
+          details: { param: key },
+        });
+      }
+      const str = String(val);
+      if (
+        !str ||
+        str === "." ||
+        str === ".." ||
+        str.includes("/") ||
+        str.includes("\\") ||
+        hasControlChars(str)
+      ) {
+        throw new ValidationError({
+          subtype: "invalid_path_param",
+          message: `Invalid path parameter "${key}" for tool "${tool.name}"`,
+          details: { param: key },
+        });
+      }
+      if (
+        redactSensitiveParams &&
+        (sensitiveRootKeys.has(key) || (sensitive as readonly string[] | undefined)?.includes(""))
+      ) {
+        return "[REDACTED]";
+      }
+      return encodeURIComponent(str);
+    });
+
+  const path = substitutePath(false);
 
   const rest: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(input)) {
@@ -88,12 +116,11 @@ async function invokeDeclarativeRest(
 
   // Never send a non-GET REST mutation during dry-run (raw REST endpoints ignore X-Dry-Run).
   if (ctx.dryRun && binding.method !== "GET") {
-    const sensitive = tool.policy.mode === "write" ? tool.policy.sensitiveFields : undefined;
     return {
       data: {
         preview: {
           method: binding.method,
-          path,
+          path: sensitive?.length ? substitutePath(true) : path,
           [payloadMode]: redactSensitive(rest, sensitive),
         },
       },

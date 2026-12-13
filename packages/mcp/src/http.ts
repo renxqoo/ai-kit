@@ -6,7 +6,7 @@ import {
   extractBearerToken,
   type AuthResolver,
 } from "@ai-kit/core/auth-bearer";
-import type { SerializedError } from "@ai-kit/core/errors";
+import { AiKitError, type SerializedError } from "@ai-kit/core/errors";
 import type { AuthIdentity } from "@ai-kit/core/tool";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -18,7 +18,7 @@ const DEFAULT_MAX_SESSIONS = 1000;
 const DEFAULT_SESSION_IDLE_TTL_MS = 30 * 60 * 1000;
 
 interface ActiveSession {
-  readonly id: string;
+  activePosts: number;
   readonly subject: string | null;
   readonly server: McpServer;
   readonly transport: WebStandardStreamableHTTPServerTransport;
@@ -38,8 +38,14 @@ export function createHttpMcpHandler(options: HttpMcpHandlerOptions): HttpMcpCon
   const healthPath = options.healthPath ?? "/healthz";
   const stateful = options.stateful ?? false;
   const enableJsonResponse = options.enableJsonResponse ?? !stateful;
-  const maxSessions = Math.max(1, options.maxSessions ?? DEFAULT_MAX_SESSIONS);
-  const idleTtlMs = Math.max(1, options.sessionIdleTtlMs ?? DEFAULT_SESSION_IDLE_TTL_MS);
+  const maxSessions =
+    typeof options.maxSessions === "number" && Number.isFinite(options.maxSessions)
+      ? Math.max(1, Math.floor(options.maxSessions))
+      : DEFAULT_MAX_SESSIONS;
+  const idleTtlMs =
+    typeof options.sessionIdleTtlMs === "number" && Number.isFinite(options.sessionIdleTtlMs)
+      ? Math.max(1, Math.floor(options.sessionIdleTtlMs))
+      : DEFAULT_SESSION_IDLE_TTL_MS;
 
   const protectedResourceMetadata = options.oauth
     ? createProtectedResourceMetadata({
@@ -54,15 +60,21 @@ export function createHttpMcpHandler(options: HttpMcpHandlerOptions): HttpMcpCon
   const configuredMetadataUrl = options.oauth
     ? deriveResourceMetadataUrl(options.oauth.resource, mcpPath)
     : undefined;
+  const configuredMetadataPath = configuredMetadataUrl
+    ? safePathname(configuredMetadataUrl)
+    : undefined;
 
   const sessions = new Map<string, ActiveSession>();
   let pendingSessions = 0;
   let closed = false;
 
+  function isExpired(session: ActiveSession, now: number) {
+    return session.activePosts === 0 && now - session.lastActiveAt >= idleTtlMs;
+  }
+
   function sweepExpired(now = Date.now()): void {
-    const cutoff = now - idleTtlMs;
     for (const [id, session] of sessions.entries()) {
-      if (session.lastActiveAt <= cutoff) {
+      if (isExpired(session, now)) {
         sessions.delete(id);
         void session.server.close().catch(() => {});
       }
@@ -78,6 +90,32 @@ export function createHttpMcpHandler(options: HttpMcpHandlerOptions): HttpMcpCon
       )
     : undefined;
   sweepTimer?.unref?.();
+
+  function validateDnsRebinding(request: Request): Response | null {
+    if (options.allowedHosts?.length) {
+      const host = request.headers.get("host");
+      if (!host || !options.allowedHosts.includes(host)) {
+        return jsonErrorResponse(403, {
+          type: "authorization",
+          subtype: "forbidden_host",
+          code: 403,
+          message: "Host header is not allowed",
+        });
+      }
+    }
+    if (options.allowedOrigins?.length) {
+      const origin = request.headers.get("origin");
+      if (origin && !options.allowedOrigins.includes(origin)) {
+        return jsonErrorResponse(403, {
+          type: "authorization",
+          subtype: "forbidden_origin",
+          code: 403,
+          message: "Origin header is not allowed",
+        });
+      }
+    }
+    return null;
+  }
 
   function transportSecurityOptions() {
     const enable = Boolean(options.allowedOrigins?.length || options.allowedHosts?.length);
@@ -155,7 +193,9 @@ export function createHttpMcpHandler(options: HttpMcpHandlerOptions): HttpMcpCon
     try {
       identity = await options.oauth.verifyBearer(token, request.signal);
     } catch (error) {
-      // Transient AS / introspection / JWKS outage must return 503, NEVER 401 invalid_token.
+      // Transient AS / introspection / JWKS outage must return 503, NEVER 401 invalid_token,
+      // and must NOT leak raw internal exception text to unauthenticated callers.
+      const retryable = !(error instanceof AiKitError && error.retryable === false);
       return {
         ok: false,
         response: jsonErrorResponse(
@@ -164,13 +204,10 @@ export function createHttpMcpHandler(options: HttpMcpHandlerOptions): HttpMcpCon
             type: "network",
             subtype: "auth_verifier_unavailable",
             code: 503,
-            message:
-              error instanceof Error
-                ? error.message
-                : "Authentication verification service temporarily unavailable",
-            retryable: true,
+            message: "Authentication verification service temporarily unavailable",
+            retryable,
           },
-          { "retry-after": "5" },
+          retryable ? { "retry-after": "5" } : undefined,
         ),
       };
     }
@@ -216,31 +253,20 @@ export function createHttpMcpHandler(options: HttpMcpHandlerOptions): HttpMcpCon
     const server = createMcpServer(options, "mcp-http");
     await server.connect(transport);
 
-    let keepAliveForStream = false;
-    try {
-      const response = await transport.handleRequest(request, { authInfo });
-      const contentType = response.headers.get("content-type") ?? "";
+    return servePost(transport, request, authInfo, () => server.close().catch(() => {}));
+  }
 
-      // In SSE streaming mode (`enableJsonResponse: false`), `handleRequest` returns the Response
-      // BEFORE async tool handlers write events. Close `server` ONLY once the stream finishes/cancels.
-      if (!enableJsonResponse && contentType.includes("text/event-stream") && response.body) {
-        keepAliveForStream = true;
-        const wrappedBody = wrapStreamWithCleanup(response.body, () => {
-          void server.close().catch(() => {});
-        });
-        return new Response(wrappedBody, {
-          status: response.status,
-          statusText: response.statusText,
-          headers: response.headers,
-        });
-      }
-
-      return response;
-    } finally {
-      if (!keepAliveForStream) {
-        await server.close().catch(() => {});
-      }
+  function serveSession(session: ActiveSession, request: Request, authInfo?: AuthInfo) {
+    // A standalone GET is a notification subscription, not an active tool call.
+    if (request.method !== "POST") {
+      session.lastActiveAt = Date.now();
+      return session.transport.handleRequest(request, { authInfo });
     }
+    session.activePosts++;
+    return servePost(session.transport, request, authInfo, () => {
+      session.activePosts--;
+      session.lastActiveAt = Date.now();
+    });
   }
 
   async function handleStateful(
@@ -271,8 +297,7 @@ export function createHttpMcpHandler(options: HttpMcpHandlerOptions): HttpMcpCon
           message: "Unknown MCP session",
         });
       }
-      const now = Date.now();
-      if (now - existing.lastActiveAt >= idleTtlMs) {
+      if (isExpired(existing, Date.now())) {
         sessions.delete(incomingSessionId);
         void existing.server.close().catch(() => {});
         return jsonErrorResponse(404, {
@@ -291,8 +316,7 @@ export function createHttpMcpHandler(options: HttpMcpHandlerOptions): HttpMcpCon
           message: "Session belongs to another subject",
         });
       }
-      existing.lastActiveAt = now;
-      return existing.transport.handleRequest(request, { authInfo });
+      return serveSession(existing, request, authInfo);
     }
 
     if (request.method !== "POST") {
@@ -343,7 +367,7 @@ export function createHttpMcpHandler(options: HttpMcpHandlerOptions): HttpMcpCon
       });
       server = createMcpServer(options, "mcp-http");
       const active: ActiveSession = {
-        id: sessionId,
+        activePosts: 0,
         subject: callerSubject,
         server,
         transport,
@@ -368,7 +392,7 @@ export function createHttpMcpHandler(options: HttpMcpHandlerOptions): HttpMcpCon
       sessions.set(sessionId, active);
       releaseReservation();
 
-      const response = await transport.handleRequest(request, { authInfo });
+      const response = await serveSession(active, request, authInfo);
       if (response.status >= 400) {
         sessions.delete(sessionId);
         await server.close().catch(() => {});
@@ -401,7 +425,8 @@ export function createHttpMcpHandler(options: HttpMcpHandlerOptions): HttpMcpCon
       if (
         protectedResourceMetadata &&
         (pathname === "/.well-known/oauth-protected-resource" ||
-          pathname === `/.well-known/oauth-protected-resource${mcpPath}`) &&
+          pathname === `/.well-known/oauth-protected-resource${mcpPath === "/" ? "" : mcpPath}` ||
+          (configuredMetadataPath !== undefined && pathname === configuredMetadataPath)) &&
         request.method === "GET"
       ) {
         return Response.json(protectedResourceMetadata, {
@@ -418,6 +443,10 @@ export function createHttpMcpHandler(options: HttpMcpHandlerOptions): HttpMcpCon
         });
       }
 
+      // Enforce DNS rebinding protection BEFORE Bearer verification and session lookup.
+      const rebindingRejected = validateDnsRebinding(request);
+      if (rebindingRejected) return rebindingRejected;
+
       const authResult = await authenticateRequest(request);
       if (!authResult.ok) return authResult.response;
 
@@ -428,7 +457,9 @@ export function createHttpMcpHandler(options: HttpMcpHandlerOptions): HttpMcpCon
 
     async notifyToolsChanged(identity?: AuthIdentity | null): Promise<number> {
       // Broadcast invalidation when identity is omitted; subject-scoped when identity is provided.
-      await options.runtime.catalog.invalidate?.(identity);
+      await options.runtime.catalog.invalidate?.(
+        identity ? { subject: identity.subject, token: "" } : identity,
+      );
 
       let notified = 0;
       for (const session of sessions.values()) {
@@ -471,44 +502,52 @@ function jsonErrorResponse(
 function deriveResourceMetadataUrl(resource: string, mcpPath: string): string | undefined {
   try {
     const parsed = new URL(resource);
-    const suffix = mcpPath === "/" ? "" : mcpPath;
+    const resourcePath = parsed.pathname.replace(/\/+$/, "");
+    const suffix = resourcePath || (mcpPath === "/" ? "" : mcpPath);
     return `${parsed.origin}/.well-known/oauth-protected-resource${suffix}`;
   } catch {
     return undefined;
   }
 }
 
-function wrapStreamWithCleanup(
-  source: ReadableStream<Uint8Array>,
-  onDone: () => void,
-): ReadableStream<Uint8Array> {
-  const reader = source.getReader();
-  let cleaned = false;
-  const cleanup = () => {
-    if (cleaned) return;
-    cleaned = true;
-    reader.releaseLock();
-    onDone();
-  };
+function safePathname(rawUrl: string): string | undefined {
+  try {
+    return new URL(rawUrl).pathname;
+  } catch {
+    return undefined;
+  }
+}
 
-  return new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      try {
-        const { done, value } = await reader.read();
-        if (done) {
-          controller.close();
-          cleanup();
-          return;
-        }
-        if (value) controller.enqueue(value);
-      } catch (err) {
-        controller.error(err);
-        cleanup();
-      }
-    },
-    async cancel(reason) {
-      await reader.cancel(reason).catch(() => {});
-      cleanup();
-    },
-  });
+// JSON settles with the response, but POST SSE returns its headers before
+// execution completes. Keep the server/session active until EOF or cancellation.
+async function servePost(
+  transport: WebStandardStreamableHTTPServerTransport,
+  request: Request,
+  authInfo: AuthInfo | undefined,
+  onDone: () => void | Promise<void>,
+): Promise<Response> {
+  let streaming = false;
+  try {
+    const response = await transport.handleRequest(request, { authInfo });
+    if (!response.body || !response.headers.get("content-type")?.includes("text/event-stream")) {
+      return response;
+    }
+    const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>(
+      undefined,
+      undefined,
+      { highWaterMark: 1 },
+    );
+    const result = new Response(readable, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+    // The final event may still be buffered for the HTTP consumer. Its delivery
+    // should not pin the session once the SDK has finished producing events.
+    void response.body.pipeTo(writable).then(onDone, onDone);
+    streaming = true;
+    return result;
+  } finally {
+    if (!streaming) await onDone();
+  }
 }

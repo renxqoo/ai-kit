@@ -42,6 +42,10 @@ bun examples/full-e2e-demo/src/cli.ts docs list
 bun examples/full-e2e-demo/src/cli.ts docs get --id doc-001
 bun examples/full-e2e-demo/src/cli.ts orders list --status paid
 
+# 分页读取，下一页沿用相同的筛选条件和上一页返回的 meta.pagination.nextToken
+bun examples/full-e2e-demo/src/cli.ts orders list --status paid --limit 1 --json
+bun examples/full-e2e-demo/src/cli.ts orders list --status paid --limit 1 --next-token ord-1001 --json
+
 # 4. 体验写操作干跑与确认（Alice 账号可用）
 bun examples/full-e2e-demo/src/cli.ts orders refund --id ord-1001 --reason "测试退款" --dry-run
 bun examples/full-e2e-demo/src/cli.ts orders refund --id ord-1001 --reason "测试退款" --yes
@@ -56,3 +60,5 @@ bun examples/full-e2e-demo/src/cli.ts reports summary
 # 6. 退出登录并撤销服务端 Token
 bun examples/full-e2e-demo/src/cli.ts auth logout
 ```
+
+示例网关用本次进程内的账号和幂等键记录 `orders.create` 的首次结果。同一请求重放会返回创建时的订单快照，即使订单后来已退款。相同键对应不同订单参数时，网关返回 409。分页示例使用初始订单数据，实际调用请读取上次响应中的游标，直到 `meta.pagination.complete` 为真。

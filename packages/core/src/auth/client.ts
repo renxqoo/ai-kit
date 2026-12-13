@@ -5,17 +5,23 @@ import {
   validateTimeoutMs,
   type FetchLike,
 } from "../http/client.js";
+import { createSingleflight } from "../store/concurrency.js";
+import {
+  assertSafeOAuthUrl,
+  buildWwwAuthenticateHeader,
+  createProtectedResourceMetadata,
+} from "./metadata.js";
 import type {
   AuthorizationServerMetadata,
   DeviceAuthorizationResponse,
   OAuthEndpoints,
   OAuthTokenResponse,
   OAuthUserProfile,
-  ProtectedResourceMetadata,
 } from "./types.js";
 
+export { assertSafeOAuthUrl, buildWwwAuthenticateHeader, createProtectedResourceMetadata };
+
 const MAX_OAUTH_RESPONSE_BYTES = 1024 * 1024;
-const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
 
 export interface OAuth21ClientOptions {
   /** OAuth 2.1 issuer URL for RFC 8414 / OIDC discovery (e.g. `https://auth.example.com`). */
@@ -58,74 +64,6 @@ export type DevicePollResult =
   | { status: "slow_down" }
   | { status: "error"; code: string; message: string };
 
-/** Build RFC 9728 Protected Resource Metadata JSON for Remote MCP servers. */
-export function createProtectedResourceMetadata(options: {
-  resource: string;
-  authorizationServers: string[];
-  scopesSupported?: string[];
-  resourceName?: string;
-  resourceDocumentation?: string;
-}): ProtectedResourceMetadata {
-  return {
-    resource: options.resource,
-    authorization_servers: [...options.authorizationServers],
-    bearer_methods_supported: ["header"],
-    ...(options.scopesSupported ? { scopes_supported: [...options.scopesSupported] } : {}),
-    ...(options.resourceName ? { resource_name: options.resourceName } : {}),
-    ...(options.resourceDocumentation
-      ? { resource_documentation: options.resourceDocumentation }
-      : {}),
-  };
-}
-
-/** Build standard RFC 9728 / MCP `WWW-Authenticate` header for 401/403 responses. */
-export function buildWwwAuthenticateHeader(
-  resourceMetadataUrl: string,
-  options?: { scope?: string; error?: string; errorDescription?: string },
-): string {
-  const parts = [`resource_metadata="${escapeHeaderParam(resourceMetadataUrl)}"`];
-  if (options?.scope) parts.push(`scope="${escapeHeaderParam(options.scope)}"`);
-  if (options?.error) parts.push(`error="${escapeHeaderParam(options.error)}"`);
-  if (options?.errorDescription) {
-    parts.push(`error_description="${escapeHeaderParam(options.errorDescription)}"`);
-  }
-  return `Bearer ${parts.join(", ")}`;
-}
-
-/** Validate an OAuth endpoint or verification URI: must be `https:` (or loopback `http:` for local dev). */
-export function assertSafeOAuthUrl(rawUrl: string, label: string): string {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw new InternalError({
-      subtype: "invalid_oauth_url",
-      message: `Invalid OAuth URL for ${label}`,
-    });
-  }
-  const isHttps = parsed.protocol === "https:";
-  const isLocalHttp = parsed.protocol === "http:" && LOOPBACK_HOSTS.has(parsed.hostname);
-  if (!isHttps && !isLocalHttp) {
-    throw new InternalError({
-      subtype: "unsafe_oauth_url",
-      message: `OAuth ${label} must use https (or loopback http for local development)`,
-    });
-  }
-  if (parsed.username || parsed.password) {
-    throw new InternalError({
-      subtype: "unsafe_oauth_url",
-      message: `OAuth ${label} must not embed credentials`,
-    });
-  }
-  return parsed.toString();
-}
-
-interface SharedDiscovery {
-  readonly promise: Promise<AuthorizationServerMetadata>;
-  readonly controller: AbortController;
-  waiters: number;
-}
-
 /**
  * Latest OAuth 2.1 protocol client:
  * - RFC 8414 / OIDC Discovery with §3.3 issuer validation & explicit endpoint overrides
@@ -136,7 +74,9 @@ export class OAuth21Client {
   #clientId: string;
   #clientSecret?: string;
   #discovered?: AuthorizationServerMetadata;
-  #discoverInflight?: SharedDiscovery;
+  readonly #discoverSf = createSingleflight<AuthorizationServerMetadata>(
+    "OAuth discovery cancelled",
+  );
   readonly #issuer?: string;
   readonly #overrides?: Partial<OAuthEndpoints>;
   readonly #resource?: string;
@@ -197,8 +137,13 @@ export class OAuth21Client {
       try {
         this.#discovered = await this.discover(signal);
       } catch (error) {
-        // Explicit endpoint overrides act as a documented escape hatch when a server lacks .well-known metadata.
-        if (this.#overrides?.tokenEndpoint && !signal?.aborted) {
+        // Explicit endpoint overrides act as a documented escape hatch when a server lacks
+        // `.well-known` metadata, but NEVER suppress active RFC 8414 issuer-mixup or unsafe-URL errors.
+        const isSecurityError =
+          error instanceof AuthenticationError ||
+          (error instanceof InternalError &&
+            (error.subtype === "unsafe_oauth_url" || error.subtype === "invalid_oauth_url"));
+        if (this.#overrides?.tokenEndpoint && !signal?.aborted && !isSecurityError) {
           return this.#overrides as OAuthEndpoints;
         }
         throw error;
@@ -237,28 +182,16 @@ export class OAuth21Client {
       });
     }
     if (this.#discovered) return this.#discovered;
-    if (signal?.aborted) {
-      throw new NetworkError({
-        subtype: "cancelled",
-        message: "OAuth discovery cancelled",
-        retryable: false,
-        cause: signal.reason,
-      });
-    }
+    const issuer = this.#issuer;
 
-    if (this.#discoverInflight?.controller.signal.aborted) {
-      this.#discoverInflight = undefined;
-    }
-
-    if (!this.#discoverInflight) {
-      const issuer = this.#issuer;
-      const controller = new AbortController();
-      const promise = (async (): Promise<AuthorizationServerMetadata> => {
+    return this.#discoverSf.run(
+      issuer,
+      async (sharedSignal): Promise<AuthorizationServerMetadata> => {
         const candidates = buildDiscoveryUrls(issuer);
         let lastError: unknown;
 
         for (const url of candidates) {
-          if (controller.signal.aborted) {
+          if (sharedSignal.aborted) {
             throw new NetworkError({
               subtype: "cancelled",
               message: "OAuth discovery cancelled",
@@ -269,7 +202,7 @@ export class OAuth21Client {
             const { response, body } = await this.#fetchJson(url, {
               method: "GET",
               headers: { accept: "application/json" },
-              signal: controller.signal,
+              signal: sharedSignal,
             });
             if (!response.ok) {
               lastError = new ApiError({
@@ -301,7 +234,14 @@ export class OAuth21Client {
             this.#discovered = doc as unknown as AuthorizationServerMetadata;
             return this.#discovered;
           } catch (error) {
-            if (error instanceof AuthenticationError || controller.signal.aborted) throw error;
+            if (
+              error instanceof AuthenticationError ||
+              (error instanceof InternalError &&
+                (error.subtype === "unsafe_oauth_url" || error.subtype === "invalid_oauth_url")) ||
+              sharedSignal.aborted
+            ) {
+              throw error;
+            }
             lastError = error;
           }
         }
@@ -313,66 +253,9 @@ export class OAuth21Client {
               message: `Failed to discover OAuth 2.1 metadata from ${issuer}`,
               retryable: true,
             });
-      })().finally(() => {
-        if (this.#discoverInflight?.controller === controller) {
-          this.#discoverInflight = undefined;
-        }
-      });
-
-      this.#discoverInflight = { promise, controller, waiters: 0 };
-    }
-
-    const entry = this.#discoverInflight;
-    entry.waiters++;
-
-    if (!signal) {
-      return entry.promise.finally(() => {
-        entry.waiters--;
-      });
-    }
-
-    return new Promise<AuthorizationServerMetadata>((resolve, reject) => {
-      let done = false;
-      const onAbort = () => {
-        if (done) return;
-        done = true;
-        signal.removeEventListener("abort", onAbort);
-        entry.waiters--;
-        if (entry.waiters <= 0) {
-          if (this.#discoverInflight === entry) {
-            this.#discoverInflight = undefined;
-          }
-          entry.controller.abort();
-        }
-        reject(
-          new NetworkError({
-            subtype: "cancelled",
-            message: "OAuth discovery cancelled",
-            retryable: false,
-            cause: signal.reason,
-          }),
-        );
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
-      entry.promise.then(
-        (val) => {
-          if (!done) {
-            done = true;
-            signal.removeEventListener("abort", onAbort);
-            entry.waiters--;
-            resolve(val);
-          }
-        },
-        (err) => {
-          if (!done) {
-            done = true;
-            signal.removeEventListener("abort", onAbort);
-            entry.waiters--;
-            reject(err);
-          }
-        },
-      );
-    });
+      },
+      signal,
+    );
   }
 
   async buildAuthorizationUrl(params: {
@@ -433,7 +316,9 @@ export class OAuth21Client {
       form,
       params.signal,
     );
-    if (!response.ok) throw toOAuthFailure(response, body, "authorization_code exchange failed");
+    if (!response.ok) {
+      throw classifyTokenEndpointError(response, body, "authorization_code exchange failed");
+    }
     return parseTokenResponse(body, "token");
   }
 
@@ -459,7 +344,9 @@ export class OAuth21Client {
       form,
       params?.signal,
     );
-    if (!response.ok) throw toOAuthFailure(response, body, "device_authorization failed");
+    if (!response.ok) {
+      throw classifyTokenEndpointError(response, body, "device_authorization failed");
+    }
 
     const obj = expectObject(body, "device_authorization");
     const verificationUri = assertSafeOAuthUrl(
@@ -664,7 +551,7 @@ export class OAuth21Client {
     let bytes: Uint8Array;
     try {
       response = await this.#fetch(url, { ...init, signal, redirect: "error" });
-      bytes = await readBoundedResponseBytes(response, MAX_OAUTH_RESPONSE_BYTES);
+      bytes = await readBoundedResponseBytes(response, MAX_OAUTH_RESPONSE_BYTES, signal);
     } catch (cause) {
       if (cause instanceof NetworkError) throw cause;
       if (callerSignal?.aborted) {
@@ -756,7 +643,7 @@ function parseTokenResponse(body: unknown, endpoint: string): OAuthTokenResponse
   return {
     access_token: expectString(obj, "access_token", endpoint),
     ...(typeof obj.token_type === "string" ? { token_type: obj.token_type } : {}),
-    ...(typeof obj.expires_in === "number" && Number.isFinite(obj.expires_in)
+    ...(typeof obj.expires_in === "number" && Number.isFinite(obj.expires_in) && obj.expires_in >= 0
       ? { expires_in: obj.expires_in }
       : {}),
     ...(typeof obj.refresh_token === "string" && obj.refresh_token
@@ -843,14 +730,4 @@ function expectNumber(obj: Record<string, unknown>, key: string, endpoint: strin
 
 function readString(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-/** Escape RFC 7230 quoted-string and restrict to printable ASCII (0x20-0x7e) to prevent header injection and non-Latin1 `Headers` crashes. */
-function escapeHeaderParam(value: string): string {
-  let cleaned = "";
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code >= 0x20 && code <= 0x7e) cleaned += value[i]!;
-  }
-  return cleaned.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
 }

@@ -18,6 +18,8 @@ export interface InvokeRequest {
   /** Optional pre-resolved descriptor from a recent catalog lookup to avoid double-fetching. */
   descriptor?: ToolDescriptor;
   catalogVersion?: string;
+  /** Preserve the cause of a partial listing when using a pre-resolved local descriptor. */
+  offlineError?: AiKitError;
   /** Override the runtime's default AuthResolver for this call (used by multi-tenant Remote MCP). */
   auth?: AuthResolver;
   channel?: InvocationChannel;
@@ -95,10 +97,18 @@ export interface ToolRuntime {
   ): Promise<InvokeResult<T>>;
   listTools(
     auth?: AuthResolver,
-    options?: { refresh?: boolean; signal?: AbortSignal },
+    options?: {
+      refresh?: boolean;
+      signal?: AbortSignal;
+      /** Offer offline local tools on auth/network failure. Explicit refresh stays authoritative. */
+      allowOffline?: boolean;
+    },
   ): Promise<{
     version: string;
     tools: readonly ToolDescriptor[];
+    fromCache?: boolean;
+    /** Propagate this failure if dispatch cannot be satisfied by the partial listing. */
+    offlineError?: AiKitError;
   }>;
   describeTool(
     name: string,
@@ -110,4 +120,6 @@ export interface ToolRuntime {
     auth?: AuthResolver,
     options?: { refresh?: boolean; signal?: AbortSignal },
   ): Promise<readonly ToolDescriptor[]>;
+  /** Local tools explicitly marked `requireAuth: false` that remain discoverable and executable offline. */
+  listLocalOfflineTools(): readonly ToolDescriptor[];
 }

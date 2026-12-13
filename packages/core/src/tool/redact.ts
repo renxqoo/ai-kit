@@ -49,18 +49,28 @@ function stepInto(container: unknown, segment: string): unknown {
     : undefined;
 }
 
-function safeClone(value: unknown, seen = new WeakSet<object>()): unknown {
+function safeClone(value: unknown, ancestors = new WeakSet<object>()): unknown {
   if (value === null || typeof value !== "object") return value;
   try {
     return structuredClone(value);
   } catch {
-    if (seen.has(value)) return "[Circular]";
-    seen.add(value);
-    if (Array.isArray(value)) return value.map((item) => safeClone(item, seen));
-    const copy: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-      copy[key] = typeof entry === "function" ? "[Function]" : safeClone(entry, seen);
+    if (ancestors.has(value)) return "[Circular]";
+    ancestors.add(value);
+    try {
+      if (Array.isArray(value)) return value.map((item) => safeClone(item, ancestors));
+      const copy: Record<string, unknown> = {};
+      for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+        if (UNSAFE_SEGMENTS.has(key)) continue;
+        Object.defineProperty(copy, key, {
+          value: typeof entry === "function" ? "[Function]" : safeClone(entry, ancestors),
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      }
+      return copy;
+    } finally {
+      ancestors.delete(value);
     }
-    return copy;
   }
 }

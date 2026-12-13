@@ -1,25 +1,19 @@
-import { createHash } from "node:crypto";
-import {
-  AuthenticationError,
-  AuthorizationError,
-  InternalError,
-  NetworkError,
-} from "../errors/index.js";
+import { createCatalogCache } from "./cache.js";
+import { selectFromCatalog } from "./lookup.js";
+import { ApiError, InternalError, NetworkError } from "../errors/index.js";
 import { classifyHttpError, createHttpClient, type FetchLike } from "../http/client.js";
-import type { HttpMethod } from "../http/types.js";
-import { createLruCacheStore } from "../store/lru-cache.js";
+import { createSingleflight, makeCancelledError } from "../store/concurrency.js";
 import type { KeyValueStore } from "../store/types.js";
 import {
   assertSafeIdempotencyHeader,
   assertValidToolName,
   deriveToolGroup,
-} from "../tool/define.js";
+  validateRemoteHttpBinding,
+} from "../tool/contract.js";
 import { filterToolsByQuery } from "../tool/search.js";
 import { isPlainRecord } from "../tool/validate.js";
-import type { AuthIdentity, RemoteHttpBinding, ToolDescriptor, ToolPolicy } from "../tool/types.js";
+import type { AuthIdentity, ToolDescriptor, ToolPolicy } from "../tool/types.js";
 import type { CatalogProvider, CatalogQueryOptions, CatalogSnapshot } from "./types.js";
-
-const ALLOWED_HTTP_METHODS = new Set<HttpMethod>(["GET", "POST", "PUT", "PATCH", "DELETE"]);
 
 export interface HttpCatalogOptions {
   baseUrl: string;
@@ -29,7 +23,7 @@ export interface HttpCatalogOptions {
   cache?: KeyValueStore;
   /** Cache freshness window in ms. Defaults to 60_000 (1 minute). */
   ttlMs?: number;
-  /** Serve stale cache if gateway catalog endpoint transiently fails (non-auth errors). Default true. */
+  /** Allow stale data on retryable failures of ordinary reads. Explicit refresh always reports errors. Default true. */
   staleOnError?: boolean;
   /** Upper bound on tracked subject/key metadata entries to prevent unbounded memory growth. Default 2048. */
   maxTrackedKeys?: number;
@@ -39,330 +33,121 @@ export interface HttpCatalogOptions {
   parseResponse?: (payload: unknown) => { version: string; tools: ToolDescriptor[] };
 }
 
-interface SharedCatalogFetch {
-  readonly promise: Promise<CatalogSnapshot>;
-  readonly controller: AbortController;
-  waiters: number;
-}
-
-/**
- * Dynamic account-scoped tool catalog with:
- * - Unambiguous per-gateway + per-subject + sorted-scopes cache keys
- * - Monotonic generation fencing so `invalidate()` can never be overwritten by stale in-flight fetches
- * - Token-isolated, refcounted abort-safe singleflight deduplication
- * - Strict validation of remote `tool.http` and `policy.idempotencyHeader`
- */
+/** Account-scoped dynamic catalog with conditional GETs and cancellable shared fetches. */
 export function createHttpCatalog(options: HttpCatalogOptions): CatalogProvider {
   const normalizedBase = options.baseUrl.replace(/\/+$/, "");
   const toolsPath = options.toolsPath ?? "/v1/tools";
-  const cache = options.cache ?? createLruCacheStore(256);
-  const ttlMs = options.ttlMs ?? 60_000;
+  const ttlMs =
+    typeof options.ttlMs === "number" && Number.isFinite(options.ttlMs)
+      ? Math.max(0, options.ttlMs)
+      : 60_000;
   const staleOnError = options.staleOnError ?? true;
-  const maxTrackedKeys = Math.max(16, Math.floor(options.maxTrackedKeys ?? 2048));
+  const maxTrackedKeys =
+    typeof options.maxTrackedKeys === "number" && Number.isFinite(options.maxTrackedKeys)
+      ? Math.max(16, Math.floor(options.maxTrackedKeys))
+      : 2048;
   const http = createHttpClient({
     baseUrl: normalizedBase,
     timeoutMs: options.timeoutMs ?? 15_000,
     fetch: options.fetch,
   });
 
-  const inflight = new Map<string, SharedCatalogFetch>();
-  const keyGenerations = new Map<string, number>();
-  const subjectKeys = new Map<string, Set<string>>();
-  let trackedKeyCount = 0;
-  let globalGeneration = 0;
+  const singleflight = createSingleflight<CatalogSnapshot>("Catalog request cancelled");
+  const cache = createCatalogCache(normalizedBase, toolsPath, options.cache, maxTrackedKeys);
 
-  function currentGen(key: string): number {
-    return globalGeneration + (keyGenerations.get(key) ?? 0);
-  }
-
-  function maxGenerationOffset(): number {
-    let max = 0;
-    for (const v of keyGenerations.values()) {
-      if (v > max) max = v;
-    }
-    return max;
-  }
-
-  function bumpKeyGeneration(key: string): void {
-    if (keyGenerations.size >= maxTrackedKeys && !keyGenerations.has(key)) {
-      // Compact while preserving strict monotonicity of currentGen(k) for every key k.
-      globalGeneration += maxGenerationOffset() + 1;
-      keyGenerations.clear();
-      return;
-    }
-    keyGenerations.set(key, (keyGenerations.get(key) ?? 0) + 1);
-  }
-
-  function computeCacheKey(auth: AuthIdentity | null): { subject: string; key: string } {
-    const subject = auth?.subject ?? "anonymous";
-    const sortedScopes = auth?.scopes?.length ? [...new Set(auth.scopes)].sort() : [];
-    const digest = createHash("sha256")
-      .update(JSON.stringify([normalizedBase, toolsPath, subject, sortedScopes]))
-      .digest("hex")
-      .slice(0, 24);
-    return { subject, key: `catalog:${digest}` };
-  }
-
-  function trackSubjectKey(subject: string, key: string): void {
-    let set = subjectKeys.get(subject);
-    if (set) {
-      // Refresh subject recency (LRU)
-      subjectKeys.delete(subject);
-      subjectKeys.set(subject, set);
-      if (set.has(key)) return;
-    } else {
-      set = new Set();
-      subjectKeys.set(subject, set);
-    }
-    set.add(key);
-    trackedKeyCount++;
-    while (trackedKeyCount > maxTrackedKeys && subjectKeys.size > 1) {
-      const oldest = subjectKeys.entries().next().value;
-      if (!oldest) break;
-      const [oldestSubject, oldestSet] = oldest;
-      subjectKeys.delete(oldestSubject);
-      trackedKeyCount -= oldestSet.size;
-    }
-    if (trackedKeyCount > maxTrackedKeys && set.size > maxTrackedKeys) {
-      for (const oldKey of set) {
-        if (trackedKeyCount <= maxTrackedKeys) break;
-        if (oldKey === key) continue;
-        set.delete(oldKey);
-        trackedKeyCount--;
-      }
-    }
-  }
-
-  function cacheKeyFor(auth: AuthIdentity | null): { subject: string; key: string } {
-    const computed = computeCacheKey(auth);
-    trackSubjectKey(computed.subject, computed.key);
-    return computed;
-  }
-
-  async function fetchFresh(
+  async function list(
     auth: AuthIdentity | null,
-    cached: CatalogSnapshot | null,
-    signal?: AbortSignal,
+    opts?: CatalogQueryOptions,
   ): Promise<CatalogSnapshot> {
-    if (signal?.aborted) {
-      throw new NetworkError({
-        subtype: "cancelled",
-        message: "Catalog request cancelled",
-        retryable: false,
-        cause: signal.reason,
-      });
+    const signal = opts?.signal;
+    if (signal?.aborted) throw makeCancelledError("Catalog request cancelled", signal.reason);
+    const entry = await cache.read(auth);
+    if (signal?.aborted) throw makeCancelledError("Catalog request cancelled", signal.reason);
+    const cached = entry.snapshot;
+    if (cached && !opts?.refresh && Date.now() - cached.fetchedAt < ttlMs) {
+      return { ...cached, fromCache: true };
     }
 
-    const { key } = cacheKeyFor(auth);
-    const startGen = currentGen(key);
-    const tokenHash = auth?.token
-      ? createHash("sha256").update(auth.token).digest("hex").slice(0, 16)
-      : "anon";
-    const inflightKey = `${key}:${tokenHash}:${startGen}`;
-
-    let shared = inflight.get(inflightKey);
-    if (shared?.controller.signal.aborted) {
-      inflight.delete(inflightKey);
-      shared = undefined;
-    }
-    if (!shared) {
-      const controller = new AbortController();
-      const promise = (async (): Promise<CatalogSnapshot> => {
-        const headers: Record<string, string> = { accept: "application/json" };
-        if (auth?.token) headers.authorization = `Bearer ${auth.token}`;
-        // Only send If-None-Match when we have a genuine server-supplied ETag.
-        if (cached?.etag) headers["if-none-match"] = cached.etag;
-
-        try {
+    // Only the HTTP work is shared. Each waiter owns its cancellation and freshness policy.
+    try {
+      return await singleflight.run(
+        entry.key,
+        async (sharedSignal) => {
+          const headers: Record<string, string> = { accept: "application/json" };
+          if (auth?.token) headers.authorization = `Bearer ${auth.token}`;
+          if (cached?.etag) headers["if-none-match"] = cached.etag;
           const res = await http.get<unknown>(toolsPath, {
             headers,
-            signal: controller.signal,
+            signal: sharedSignal,
             allowHttpErrors: true,
           });
+          if (res.status >= 400) throw classifyHttpError(res);
 
-          if (res.status === 304 && cached) {
-            const refreshed: CatalogSnapshot = { ...cached, fetchedAt: Date.now() };
-            if (currentGen(key) === startGen) {
-              await cache.set(key, refreshed);
+          let snapshot: CatalogSnapshot;
+          if (res.status === 304 && cached?.etag) {
+            snapshot = {
+              ...cached,
+              etag: res.headers.etag ?? cached.etag,
+              fetchedAt: Date.now(),
+              fromCache: false,
+            };
+          } else if (res.status >= 200 && res.status < 300) {
+            const parsed = (options.parseResponse ?? defaultParseCatalogResponse)(res.data);
+            const names = new Set<string>();
+            for (const tool of parsed.tools) {
+              if (names.has(tool.name)) {
+                throw new InternalError({
+                  subtype: "invalid_catalog_response",
+                  message: `Duplicate catalog tool name "${tool.name}"`,
+                });
+              }
+              names.add(tool.name);
             }
-            return refreshed;
-          }
-
-          if (res.status >= 400) {
-            throw classifyHttpError(res);
-          }
-
-          if (res.status < 200 || res.status >= 300) {
+            snapshot = {
+              version: parsed.version,
+              ...(res.headers.etag ? { etag: res.headers.etag } : {}),
+              fetchedAt: Date.now(),
+              tools: parsed.tools,
+              fromCache: false,
+            };
+          } else {
             throw new InternalError({
               subtype: "unexpected_catalog_status",
               code: res.status,
               message: `Gateway catalog endpoint returned unexpected HTTP ${res.status}`,
             });
           }
-
-          const parsed = options.parseResponse
-            ? options.parseResponse(res.data)
-            : defaultParseCatalogResponse(res.data);
-          const etag = res.headers.etag;
-          const snapshot: CatalogSnapshot = {
-            version: parsed.version,
-            ...(etag ? { etag } : {}),
-            fetchedAt: Date.now(),
-            tools: parsed.tools,
-          };
-
-          // Generation fence: never resurrect stale data if `invalidate()` ran while in-flight.
-          if (currentGen(key) === startGen) {
-            await cache.set(key, snapshot);
-          }
+          await entry.save(snapshot);
           return snapshot;
-        } catch (error) {
-          if (
-            staleOnError &&
-            cached &&
-            !(error instanceof AuthenticationError) &&
-            !(error instanceof AuthorizationError) &&
-            !(error instanceof NetworkError && error.subtype === "cancelled")
-          ) {
-            return cached;
-          }
-          throw error;
-        }
-      })().finally(() => {
-        if (inflight.get(inflightKey)?.controller === controller) {
-          inflight.delete(inflightKey);
-        }
-      });
-
-      shared = { promise, controller, waiters: 0 };
-      inflight.set(inflightKey, shared);
-    }
-
-    shared.waiters++;
-    const entry = shared;
-    if (!signal) {
-      return entry.promise.finally(() => {
-        entry.waiters--;
-      });
-    }
-
-    return new Promise<CatalogSnapshot>((resolve, reject) => {
-      let done = false;
-      const onAbort = () => {
-        if (done) return;
-        done = true;
-        signal.removeEventListener("abort", onAbort);
-        entry.waiters--;
-        if (entry.waiters <= 0) {
-          if (inflight.get(inflightKey) === entry) {
-            inflight.delete(inflightKey);
-          }
-          entry.controller.abort();
-        }
-        reject(
-          new NetworkError({
-            subtype: "cancelled",
-            message: "Catalog request cancelled",
-            retryable: false,
-            cause: signal.reason,
-          }),
-        );
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
-      entry.promise.then(
-        (val) => {
-          if (!done) {
-            done = true;
-            signal.removeEventListener("abort", onAbort);
-            entry.waiters--;
-            resolve(val);
-          }
         },
-        (err) => {
-          if (!done) {
-            done = true;
-            signal.removeEventListener("abort", onAbort);
-            entry.waiters--;
-            reject(err);
-          }
-        },
+        signal,
       );
-    });
+    } catch (error) {
+      const transient =
+        (error instanceof NetworkError || error instanceof ApiError) && error.retryable === true;
+      if (!opts?.refresh && staleOnError && cached && transient) {
+        const current = await entry.current();
+        if (signal?.aborted) throw makeCancelledError("Catalog request cancelled", signal.reason);
+        if (current) return { ...cached, fromCache: true, offlineError: error };
+      }
+      throw error;
+    }
   }
 
   return {
-    async list(
-      auth: AuthIdentity | null,
-      queryOpts?: CatalogQueryOptions,
-    ): Promise<CatalogSnapshot> {
-      const { key } = cacheKeyFor(auth);
-      const cached = await cache.get<CatalogSnapshot>(key);
-      const isFresh = cached !== null && Date.now() - cached.fetchedAt < ttlMs;
-      if (isFresh && !queryOpts?.refresh) {
-        return cached;
-      }
-      return fetchFresh(auth, cached, queryOpts?.signal);
+    list,
+    invalidate: cache.invalidate,
+    async get(name, auth, opts) {
+      const { match } = await selectFromCatalog(
+        (refresh) => list(auth, { ...opts, refresh }),
+        (tools) => tools.find((t) => t.name === name),
+        { refresh: opts?.refresh },
+      );
+      return match;
     },
-
-    async get(
-      name: string,
-      auth: AuthIdentity | null,
-      queryOpts?: CatalogQueryOptions,
-    ): Promise<ToolDescriptor | null> {
-      const snapshot = await this.list(auth, queryOpts);
-      return snapshot.tools.find((t) => t.name === name) ?? null;
-    },
-
-    async search(
-      query: string,
-      auth: AuthIdentity | null,
-      queryOpts?: CatalogQueryOptions,
-    ): Promise<readonly ToolDescriptor[]> {
-      const snapshot = await this.list(auth, queryOpts);
+    async search(query, auth, opts) {
+      const snapshot = await list(auth, opts);
       return filterToolsByQuery(snapshot.tools, query);
-    },
-
-    async invalidate(auth?: AuthIdentity | null): Promise<void> {
-      if (auth === undefined) {
-        // Broadcast invalidation: update all in-memory metadata synchronously before awaiting async cache ops.
-        globalGeneration += maxGenerationOffset() + 1;
-        keyGenerations.clear();
-        const keysToDelete: string[] = [];
-        if (!cache.clear) {
-          for (const keys of subjectKeys.values()) {
-            for (const k of keys) keysToDelete.push(k);
-          }
-        }
-        subjectKeys.clear();
-        trackedKeyCount = 0;
-
-        if (cache.clear) {
-          await cache.clear();
-        } else {
-          for (const k of keysToDelete) await cache.delete(k);
-        }
-        return;
-      }
-
-      const subject = auth?.subject ?? "anonymous";
-      const tracked = subjectKeys.get(subject);
-      if (auth && !auth.scopes?.length && tracked && tracked.size > 0) {
-        // Subject-wide invalidation: snapshot & fence synchronously before yielding on async cache deletes.
-        const keysToDelete = [...tracked];
-        subjectKeys.delete(subject);
-        trackedKeyCount = Math.max(0, trackedKeyCount - keysToDelete.length);
-        for (const k of keysToDelete) {
-          bumpKeyGeneration(k);
-        }
-        for (const k of keysToDelete) {
-          await cache.delete(k);
-        }
-        return;
-      }
-
-      const { key } = computeCacheKey(auth);
-      bumpKeyGeneration(key);
-      await cache.delete(key);
     },
   };
 }
@@ -436,41 +221,6 @@ function normalizeRemoteTool(raw: unknown, index: number): ToolDescriptor {
   };
 }
 
-/** Strictly validate declarative REST bindings to prevent SSRF, protocol injection, and path traversal. */
-export function validateRemoteHttpBinding(toolName: string, raw: unknown): RemoteHttpBinding {
-  if (!isPlainRecord(raw)) {
-    throw new InternalError({
-      subtype: "invalid_catalog_response",
-      message: `Remote tool "${toolName}" has invalid http binding`,
-    });
-  }
-  const method = raw.method;
-  if (typeof method !== "string" || !ALLOWED_HTTP_METHODS.has(method as HttpMethod)) {
-    throw new InternalError({
-      subtype: "invalid_catalog_response",
-      message: `Remote tool "${toolName}" has unsupported HTTP method "${String(method)}"`,
-    });
-  }
-  const path = raw.path;
-  if (typeof path !== "string" || !isSafeRemotePath(path)) {
-    throw new InternalError({
-      subtype: "invalid_catalog_response",
-      message: `Remote tool "${toolName}" has unsafe HTTP path "${String(path)}" (must be a clean relative path starting with "/")`,
-    });
-  }
-  if (raw.payload !== undefined && raw.payload !== "query" && raw.payload !== "body") {
-    throw new InternalError({
-      subtype: "invalid_catalog_response",
-      message: `Remote tool "${toolName}" has invalid http payload mode "${String(raw.payload)}"`,
-    });
-  }
-  return {
-    method: method as HttpMethod,
-    path,
-    ...(raw.payload ? { payload: raw.payload } : {}),
-  };
-}
-
 function normalizePolicy(raw: unknown): ToolPolicy {
   if (!isPlainRecord(raw)) return { mode: "read" };
   if (raw.mode !== "write") return { mode: "read" };
@@ -499,51 +249,4 @@ function normalizePolicy(raw: unknown): ToolPolicy {
         }
       : {}),
   };
-}
-
-function isSafeRemotePath(path: string): boolean {
-  if (
-    !path.startsWith("/") ||
-    path.startsWith("//") ||
-    path.includes("://") ||
-    path.includes("\\") ||
-    path.includes("?") ||
-    path.includes("#") ||
-    hasControlChars(path)
-  ) {
-    return false;
-  }
-  for (const rawSeg of path.split("/")) {
-    if (rawSeg === "." || rawSeg === "..") return false;
-    let decoded = rawSeg;
-    for (let pass = 0; pass < 2; pass++) {
-      try {
-        const next = decodeURIComponent(decoded);
-        if (next === decoded) break;
-        decoded = next;
-      } catch {
-        return false;
-      }
-      if (
-        decoded === "." ||
-        decoded === ".." ||
-        decoded.includes("/") ||
-        decoded.includes("\\") ||
-        decoded.includes("?") ||
-        decoded.includes("#") ||
-        hasControlChars(decoded)
-      ) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-function hasControlChars(text: string): boolean {
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return true;
-  }
-  return false;
 }

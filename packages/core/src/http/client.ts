@@ -107,7 +107,12 @@ export function mergeHeaders(
 export async function readBoundedResponseBytes(
   res: Response,
   maxBytes = DEFAULT_MAX_RESPONSE_BYTES,
+  signal?: AbortSignal,
 ): Promise<Uint8Array> {
+  if (signal?.aborted) {
+    await res.body?.cancel().catch(() => {});
+    throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  }
   const declared = res.headers.get("content-length");
   if (declared && /^\d+$/.test(declared) && Number(declared) > maxBytes) {
     await res.body?.cancel().catch(() => {});
@@ -123,9 +128,17 @@ export async function readBoundedResponseBytes(
   const chunks: Uint8Array[] = [];
   let total = 0;
 
+  const onAbort = () => {
+    void reader.cancel(signal?.reason).catch(() => {});
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      if (signal?.aborted) {
+        throw signal.reason ?? new DOMException("Aborted", "AbortError");
+      }
+      const { done, value } = await readWithSignal(reader, signal);
       if (done) break;
       if (!value) continue;
       total += value.byteLength;
@@ -140,6 +153,7 @@ export async function readBoundedResponseBytes(
       chunks.push(value);
     }
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     reader.releaseLock();
   }
 
@@ -150,6 +164,30 @@ export async function readBoundedResponseBytes(
     offset += chunk.byteLength;
   }
   return out;
+}
+
+function readWithSignal(
+  reader: { read(): Promise<{ done: boolean; value?: Uint8Array }> },
+  signal?: AbortSignal,
+): Promise<{ done: boolean; value?: Uint8Array }> {
+  if (!signal) return reader.read();
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    reader.read().then(
+      (res) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(res);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 export function createHttpClient(options: HttpClientOptions = {}): ToolHttpClient {
@@ -216,7 +254,7 @@ export function createHttpClient(options: HttpClientOptions = {}): ToolHttpClien
 
     let bytes: Uint8Array;
     try {
-      bytes = await readBoundedResponseBytes(res, maxResponseBytes);
+      bytes = await readBoundedResponseBytes(res, maxResponseBytes, signal);
     } catch (cause) {
       if (cause instanceof NetworkError) throw cause;
       throw classifyNetworkError(cause, req.signal, deadline, timeoutMs);
@@ -354,7 +392,7 @@ export function classifyHttpError(response: ToolHttpResponse): Error {
       subtype: subtype ?? "conflict",
       code: 409,
       message,
-      retryable: subtype === "catalog_outdated" ? false : true,
+      retryable: subtype !== "catalog_outdated" && subtype !== "idempotency_conflict",
       ...(mergedDetails ? { details: mergedDetails } : {}),
       ...(hint ? { hint } : {}),
     });

@@ -1,5 +1,11 @@
 import { describe, expect, it } from "bun:test";
-import { createRuntime, defineTool } from "@ai-kit/core";
+import {
+  createMemoryStore,
+  createOAuth21Manager,
+  createRuntime,
+  defineTool,
+  type CatalogProvider,
+} from "@ai-kit/core";
 import * as z from "zod";
 import { createCli, type CliIo } from "../index.js";
 
@@ -124,5 +130,125 @@ describe("@ai-kit/cli", () => {
     expect(await cli.execute(["tools"], io)).toBe(0);
     expect(io.out).toContain("orders.items.list");
     expect(io.out).toContain("----");
+  });
+
+  it("lists dynamic server tools in root `--help`, supports group help (`orders --help`), truncates large catalogs, and degrades gracefully offline/unauthenticated", async () => {
+    const remoteCatalog: CatalogProvider = {
+      async list() {
+        return {
+          version: "v1",
+          fetchedAt: Date.now(),
+          tools: [
+            {
+              name: "docs.list",
+              group: "docs",
+              description: "List server docs",
+              inputSchema: { type: "object", properties: {} },
+              policy: { mode: "read" },
+              source: "remote",
+            },
+            {
+              name: "orders.list",
+              group: "orders",
+              description: "List server orders",
+              inputSchema: { type: "object", properties: {} },
+              policy: { mode: "read" },
+              source: "remote",
+            },
+            {
+              name: "orders.refund",
+              group: "orders",
+              description: "Refund an order",
+              inputSchema: { type: "object", properties: {} },
+              policy: { mode: "write", confirmation: "required", dryRun: true },
+              source: "remote",
+            },
+          ],
+        };
+      },
+      async get(name) {
+        return (await this.list(null)).tools.find((t) => t.name === name) ?? null;
+      },
+      async search() {
+        return (await this.list(null)).tools;
+      },
+    };
+
+    const remoteCli = createCli({
+      name: "acme",
+      version: "1.0.0",
+      runtime: createRuntime({ catalog: remoteCatalog }),
+      maxHelpTools: 2,
+    });
+
+    // Root --help includes dynamic server tools & truncates cleanly at maxHelpTools
+    const ioRoot = createTestIo();
+    expect(await remoteCli.execute(["--help"], ioRoot)).toBe(0);
+    expect(ioRoot.out).toContain("Tools (3):");
+    expect(ioRoot.out).toContain("docs list");
+    expect(ioRoot.out).toContain("orders list");
+    expect(ioRoot.out).toContain("... and 1 more.");
+
+    // Group help (`orders --help` and bare `orders`) lists subgroup commands with [write] tag
+    for (const argv of [["orders", "--help"], ["orders"]]) {
+      const ioGroup = createTestIo();
+      expect(await remoteCli.execute(argv, ioGroup)).toBe(0);
+      expect(ioGroup.out).toContain("acme orders");
+      expect(ioGroup.out).toContain("Commands (2):");
+      expect(ioGroup.out).toContain("orders list");
+      expect(ioGroup.out).toContain("orders refund [write]");
+      expect(ioGroup.out).not.toContain("docs list");
+    }
+
+    // Group prefix with invalid flag still rejects with exit code 2
+    const ioBadGroupFlag = createTestIo();
+    expect(await remoteCli.execute(["orders", "--bogus", "--json"], ioBadGroupFlag)).toBe(2);
+    expect(JSON.parse(ioBadGroupFlag.err).error.type).toBe("validation");
+
+    // Unauthenticated root --help never fails (exit 0) and hints `auth login`
+    const unauthMgr = createOAuth21Manager({
+      namespace: "help-unauth",
+      endpoints: { tokenEndpoint: "https://auth.example/token" },
+      store: createMemoryStore(),
+    });
+    const unauthCli = createCli({
+      name: "acme",
+      version: "1.0.0",
+      runtime: createRuntime({ catalog: remoteCatalog, auth: unauthMgr.resolver }),
+      authManager: unauthMgr,
+    });
+    const ioUnauth = createTestIo();
+    expect(await unauthCli.execute(["--help"], ioUnauth)).toBe(0);
+    expect(ioUnauth.out).toContain("not logged in");
+    expect(ioUnauth.out).toContain("acme auth login");
+
+    // Offline / timed-out remote gateway still exits 0 quickly on `--help`
+    const slowCatalog: CatalogProvider = {
+      async list(_auth, opts) {
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(resolve, 5000);
+          opts?.signal?.addEventListener("abort", () => {
+            clearTimeout(timer);
+            reject(new Error("aborted"));
+          });
+        });
+        return { version: "v1", fetchedAt: Date.now(), tools: [] };
+      },
+      async get() {
+        return null;
+      },
+      async search() {
+        return [];
+      },
+    };
+    const slowCli = createCli({
+      name: "acme",
+      version: "1.0.0",
+      runtime: createRuntime({ catalog: slowCatalog }),
+      helpTimeoutMs: 60,
+    });
+    const ioSlow = createTestIo();
+    expect(await slowCli.execute(["--help"], ioSlow)).toBe(0);
+    expect(ioSlow.out).toContain("could not fetch remote catalog");
   });
 });

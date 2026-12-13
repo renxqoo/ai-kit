@@ -10,6 +10,7 @@
     "./store-local": "./src/store/local.ts",
     "./http": "./src/http/index.ts",
     "./tool": "./src/tool/index.ts",
+    "./tool-contract": "./src/tool/contract-entry.ts",
     "./auth": "./src/auth/index.ts",
     "./auth-bearer": "./src/auth/bearer-entry.ts",
     "./catalog": "./src/catalog/index.ts",

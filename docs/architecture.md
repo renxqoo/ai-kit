@@ -1,10 +1,10 @@
 # `ai-kit` Architecture
 
-`ai-kit` is a Bun-native, strictly layered SDK that exposes a single tool contract across **CLI**, **Local stdio MCP**, and **Remote Streamable HTTP MCP**, with OAuth 2.1 authentication and account-scoped dynamic tool catalogs.
+`ai-kit` is a Bun-native, layered SDK that exposes a single tool contract across **CLI**, **Local stdio MCP**, and **Remote Streamable HTTP MCP**, with OAuth 2.1 authentication and account-scoped dynamic tool catalogs. See [invariants and regression evidence](invariants.md) for the assumptions, counterexamples and executable checks behind this design.
 
 ## Layering & Unidirectional Dependencies
 
-All imports flow strictly downward (`L4 -> L3 -> L2 -> L1`), with zero circular dependencies and zero hidden `Symbol` channels:
+First-party runtime imports stay within a layer or flow downward (`L4 -> L3 -> L2 -> L1`). The build graph check rejects cycles.
 
 ```text
 L4 Adapters (I/O boundary)
@@ -22,13 +22,25 @@ L2 Core Contracts & Transport
 
 L1 Infrastructure Primitives (zero business/protocol knowledge)
   ├── errors/       (8 typed error categories + CLI exit code mapping; zero outbound imports)
-  └── store/        (TransactionalStore, MemoryStore, LruCacheStore; isolated `@ai-kit/core/store-local` for FileStore + bun:sqlite)
+  └── store/        (shared transaction logic, MemoryStore, LruCacheStore, isolated `@ai-kit/core/store-local` for FileStore + bun:sqlite)
 ```
 
 ## Key Design Invariants
 
-1. **Zero local-storage leakage into Remote HTTP MCP**: `@ai-kit/mcp` and `examples/remote-mcp-server` import strictly from stateless subpaths (`@ai-kit/core/errors`, `@ai-kit/core/store`, `@ai-kit/core/auth-bearer`, `@ai-kit/core/catalog`, `@ai-kit/core/runtime`), so `bun:sqlite` and `node:fs` local stores are never loaded in multi-tenant servers.
+1. **Remote build boundary.** First-party runtime imports in `@ai-kit/mcp` and `examples/remote-mcp-server` use stateless core subpaths. The remote example excludes local storage, `OAuth21Client` and the local `defineTool` schema compiler. The third-party MCP SDK itself uses Zod.
 2. **Race-free per-request auth**: CLI / Local MCP inject `LocalOAuthResolver` (singleflight 401 refresh with refcounted abort isolation); Remote HTTP MCP delivers per-request `AuthResolver` via `@modelcontextprotocol/sdk`'s `extra.authInfo` (zero shared mutable session auth slot).
 3. **Strict OAuth 2.1 security**: RFC 8414 §3.3 issuer verification, HTTPS/loopback URL enforcement, RFC 8707 mandatory `aud` check when `expectedResource` is configured, unique principal subject requirement (no shared fallback string), constant-time loopback `state` validation, and same-origin Bearer token forwarding.
 4. **Adaptive MCP tool exposure**: `mode: "adaptive"` (default) exposes direct tools when `<= 25` tools are active for the account (with `notifications/tools/list_changed`), and automatically switches to 3 O(1)-context meta-tools (`search_tools`, `describe_tool`, `invoke_tool`) when `> 25`.
 5. **Write-safety & redaction**: `--dry-run` is rejected unless `policy.dryRun === true` and never executes non-GET REST mutations; sensitive JSON Pointer fields are redacted before validation so `plugin.onError` never observes raw secrets.
+
+## Discovery and execution
+
+The CLI and MCP adapters translate inputs and render results. They pass the selected descriptor, catalog version and any offline error to the runtime. The runtime validates the business input, checks write controls, runs hooks and chooses a local handler or a gateway invocation. Each catalog operation can retry once on a 401. Execution has its own single retry and checks cancellation before every attempt.
+
+- `selectFromCatalog` owns the decision to revalidate a missing route. An ordinary cache hit can trigger one forced read on a miss. A fresh result ends lookup. After a failed revalidation a stale list can still supply known tools. A missing entry propagates the original error.
+- The CLI returns exit code 3 when a required login is missing. Group help, command routing and MCP discovery can opt into `allowOffline`. When no usable remote snapshot exists, the fallback lists only local tools explicitly marked `requireAuth: false`. A rejected login leaves the diagnostic tool's identity empty. A network outage preserves a successfully resolved identity.
+- CLI routing gives priority to built-in commands. For a conflicting prefix use the dotted spelling, such as `tools.list`. A leading `--tool <canonical-name>` selects one exact tool even for a single word such as `--tool tools`. CLI help and flag parsing follow the same root references and intersections. Use JSON for branch-specific fields.
+- MCP direct names replace dots with underscores. Custom providers that supply literal underscores use a separate escaped namespace. Clients should refresh `tools/list` after upgrading and always use its published names.
+- Direct MCP writes reserve `_dryRun`, `_confirm` and `_idempotencyKey`. For collisions, closed composition branches, whole-object equality constraints or recursion to the root, `tools/list` can advertise a required business object alongside the controls. Its name starts at `input` and gains leading underscores until unique. Clients should follow the published schema. Meta invocation already uses a separate `input` object.
+- A stateful HTTP session stays busy through active POSTs, including SSE output. Its idle interval starts when its final POST completes. A standalone notification subscription does not prevent idle expiry.
+- Split device login stores requested scopes and expiry under a digest of the device code. A resumed login takes that entry when the exchange succeeds. Expired pending entries are pruned during updates. A scope returned by the provider takes precedence.

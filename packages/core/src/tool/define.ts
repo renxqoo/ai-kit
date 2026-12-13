@@ -1,5 +1,6 @@
 import * as z from "zod";
 import { InternalError } from "../errors/index.js";
+import { assertSafeIdempotencyHeader, assertValidToolName, deriveToolGroup } from "./contract.js";
 import type {
   JsonSchema,
   LocalToolHandler,
@@ -8,19 +9,6 @@ import type {
   ToolDescriptor,
   ToolPolicy,
 } from "./types.js";
-
-const TOOL_NAME_PATTERN = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*$/;
-const SAFE_IDEMPOTENCY_HEADER = /^(?:idempotency-key|x-[a-z0-9][a-z0-9-]*)$/i;
-const FORBIDDEN_HEADERS = new Set([
-  "authorization",
-  "proxy-authorization",
-  "cookie",
-  "host",
-  "x-forwarded-for",
-  "x-forwarded-host",
-  "x-forwarded-proto",
-  "x-real-ip",
-]);
 
 export interface DefineToolOptions<
   Schema extends z.ZodObject | undefined = undefined,
@@ -53,31 +41,6 @@ const EMPTY_OBJECT_SCHEMA: JsonSchema = Object.freeze({
   properties: {},
   additionalProperties: false,
 });
-
-export function assertValidToolName(name: string): void {
-  if (!TOOL_NAME_PATTERN.test(name)) {
-    throw new InternalError({
-      subtype: "invalid_tool_name",
-      message: `Invalid tool name "${name}": use lowercase dot-separated segments like "orders.list"`,
-    });
-  }
-}
-
-export function assertSafeIdempotencyHeader(header: string): void {
-  const lower = header.toLowerCase();
-  if (!SAFE_IDEMPOTENCY_HEADER.test(header) || FORBIDDEN_HEADERS.has(lower)) {
-    throw new InternalError({
-      subtype: "invalid_policy",
-      message: `Unsafe idempotencyHeader "${header}": must be "Idempotency-Key" or a non-privileged "X-*" header`,
-    });
-  }
-}
-
-export function deriveToolGroup(name: string, explicitGroup?: string): string | undefined {
-  if (explicitGroup) return explicitGroup;
-  const dot = name.indexOf(".");
-  return dot > 0 ? name.slice(0, dot) : undefined;
-}
 
 /** Structural check resilient across dual/workspace Zod v4 module instances. */
 function isZodObjectSchema(value: unknown): value is z.ZodObject {
@@ -149,8 +112,4 @@ export function defineTool<
     run: options.run,
     dryRunPreview: options.dryRunPreview,
   };
-}
-
-export function isStructuredData(value: unknown): value is StructuredData {
-  return value === null || typeof value === "object";
 }

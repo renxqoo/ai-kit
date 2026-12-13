@@ -1,5 +1,6 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { AuthenticationError, NetworkError, ValidationError } from "../errors/index.js";
+import { createSingleflight, makeCancelledError, sleepAbortable } from "../store/concurrency.js";
 import type { TransactionalStore } from "../store/types.js";
 import type { AuthIdentity } from "../tool/types.js";
 import { startLoopbackCallbackServer } from "./callback-server.js";
@@ -86,12 +87,6 @@ export interface OAuth21Manager {
   }): Promise<StoredOAuthClient>;
 }
 
-interface SharedRefresh {
-  readonly promise: Promise<AuthIdentity | null>;
-  readonly controller: AbortController;
-  waiters: number;
-}
-
 /**
  * Local OAuth 2.1 session manager powering CLI and Local stdio MCP.
  * Guarantees safe concurrent 401 refresh via refcounted abort-safe singleflight + transactional store re-read.
@@ -103,7 +98,31 @@ export function createOAuth21Manager(options: OAuth21ManagerOptions): OAuth21Man
   const defaultFlow = options.defaultFlow ?? "authorization_code";
   const skewMs = options.proactiveRefreshSkewMs ?? DEFAULT_EXPIRY_SKEW_MS;
   const client = new OAuth21Client(options);
-  const inflightRefresh = new Map<string, SharedRefresh>();
+  const refreshSf = createSingleflight<AuthIdentity | null>("Token refresh cancelled");
+
+  // The second half of a device login can run in another process. Keep only the
+  // requested scope and expiry, indexed by a digest so simultaneous logins coexist.
+  type PendingScope = { scope: string; expiresAt: number };
+  async function updateDeviceScopes(code: string, signal?: AbortSignal, add?: PendingScope) {
+    const key = createHash("sha256").update(code).digest("hex");
+    return options.store.transact<string | undefined, Record<string, PendingScope>>(
+      `oauth:device-scopes:${options.namespace}`,
+      (tx) => {
+        const records = tx.read() ?? {};
+        const now = Date.now();
+        for (const [id, record] of Object.entries(records)) {
+          if (record.expiresAt <= now) delete records[id];
+        }
+        const prior = records[key]?.scope;
+        if (add) records[key] = add;
+        else delete records[key];
+        if (Object.keys(records).length) tx.write(records);
+        else tx.clear();
+        return prior;
+      },
+      { signal },
+    );
+  }
 
   async function ensureClientLoaded(): Promise<void> {
     if (client.clientId) return;
@@ -116,6 +135,7 @@ export function createOAuth21Manager(options: OAuth21ManagerOptions): OAuth21Man
   async function persistToken(
     token: OAuthTokenResponse,
     flow: OAuthGrantFlow,
+    requestedScope: string | undefined,
     signal?: AbortSignal,
   ): Promise<AuthIdentity> {
     let profile = null;
@@ -141,7 +161,7 @@ export function createOAuth21Manager(options: OAuth21ManagerOptions): OAuth21Man
       accessToken: token.access_token,
       ...(token.refresh_token ? { refreshToken: token.refresh_token } : {}),
       ...(typeof token.expires_in === "number" ? { expiresAt: now + token.expires_in * 1000 } : {}),
-      scopes: token.scope ? token.scope.split(/\s+/).filter(Boolean) : [...(options.scopes ?? [])],
+      scopes: (token.scope ?? requestedScope ?? "").split(/\s+/).filter(Boolean),
       grantFlow: flow,
       ...(options.resource ? { resource: options.resource } : {}),
       ...(profile && profile.subject
@@ -171,25 +191,11 @@ export function createOAuth21Manager(options: OAuth21ManagerOptions): OAuth21Man
     signal?: AbortSignal,
   ): Promise<AuthIdentity | null> {
     if (!failed.sessionId) return null;
-    if (signal?.aborted) {
-      throw new NetworkError({
-        subtype: "cancelled",
-        message: "Token refresh cancelled",
-        retryable: false,
-        cause: signal.reason,
-      });
-    }
-
     const key = `${failed.sessionId}:${failed.token}`;
-    let shared = inflightRefresh.get(key);
-    if (shared?.controller.signal.aborted) {
-      inflightRefresh.delete(key);
-      shared = undefined;
-    }
 
-    if (!shared) {
-      const controller = new AbortController();
-      const promise = (async (): Promise<AuthIdentity | null> => {
+    return refreshSf.run(
+      key,
+      async (sharedSignal): Promise<AuthIdentity | null> => {
         await ensureClientLoaded();
         return options.store.transact<AuthIdentity | null, StoredOAuthSession>(
           sessionKey,
@@ -207,16 +213,16 @@ export function createOAuth21Manager(options: OAuth21ManagerOptions): OAuth21Man
             try {
               if (current.grantFlow === "client_credentials") {
                 nextToken = await client.requestClientCredentials({
-                  scope: current.scopes.join(" ") || defaultScope,
+                  scope: current.scopes.join(" "),
                   resource: current.resource ?? options.resource,
-                  signal: controller.signal,
+                  signal: sharedSignal,
                 });
               } else {
                 if (!current.refreshToken) return null;
                 nextToken = await client.refreshToken({
                   refreshToken: current.refreshToken,
                   resource: current.resource ?? options.resource,
-                  signal: controller.signal,
+                  signal: sharedSignal,
                 });
               }
             } catch (error) {
@@ -235,84 +241,28 @@ export function createOAuth21Manager(options: OAuth21ManagerOptions): OAuth21Man
               ...(typeof nextToken.expires_in === "number"
                 ? { expiresAt: now + nextToken.expires_in * 1000 }
                 : { expiresAt: undefined }),
-              ...(nextToken.scope ? { scopes: nextToken.scope.split(/\s+/).filter(Boolean) } : {}),
+              ...(nextToken.scope !== undefined
+                ? { scopes: nextToken.scope.split(/\s+/).filter(Boolean) }
+                : {}),
               storedAt: now,
             };
             tx.write(updated);
             return sessionToIdentity(updated);
           },
-          { signal: controller.signal },
+          { signal: sharedSignal },
         );
-      })().finally(() => {
-        if (inflightRefresh.get(key)?.controller === controller) {
-          inflightRefresh.delete(key);
-        }
-      });
-
-      shared = { promise, controller, waiters: 0 };
-      inflightRefresh.set(key, shared);
-    }
-
-    shared.waiters++;
-    const entry = shared;
-
-    if (!signal) {
-      return entry.promise.finally(() => {
-        entry.waiters--;
-      });
-    }
-
-    return new Promise<AuthIdentity | null>((resolve, reject) => {
-      let done = false;
-      const detach = () => {
-        if (done) return;
-        done = true;
-        signal.removeEventListener("abort", onAbort);
-        entry.waiters--;
-        if (entry.waiters <= 0) {
-          if (inflightRefresh.get(key) === entry) {
-            inflightRefresh.delete(key);
-          }
-          entry.controller.abort();
-        }
-      };
-      const onAbort = () => {
-        detach();
-        reject(
-          new NetworkError({
-            subtype: "cancelled",
-            message: "Token refresh cancelled",
-            retryable: false,
-            cause: signal.reason,
-          }),
-        );
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
-      entry.promise.then(
-        (val) => {
-          if (!done) {
-            done = true;
-            signal.removeEventListener("abort", onAbort);
-            entry.waiters--;
-            resolve(val);
-          }
-        },
-        (err) => {
-          if (!done) {
-            done = true;
-            signal.removeEventListener("abort", onAbort);
-            entry.waiters--;
-            reject(err);
-          }
-        },
-      );
-    });
+      },
+      signal,
+    );
   }
 
   const resolver: AuthResolver = {
     mode: "local",
     required: true,
     async resolve(ctx) {
+      if (ctx?.signal?.aborted) {
+        throw makeCancelledError("Authentication resolution cancelled", ctx.signal.reason);
+      }
       if (options.staticBearerToken) {
         return {
           subject: "static-bearer",
@@ -324,18 +274,34 @@ export function createOAuth21Manager(options: OAuth21ManagerOptions): OAuth21Man
       if (!session) return null;
       const identity = sessionToIdentity(session);
 
-      // Proactively refresh known-expired or soon-to-expire sessions before hitting 401.
+      const now = Date.now();
+      const isExpired = session.expiresAt !== undefined && session.expiresAt <= now;
       const canRefresh =
         Boolean(session.refreshToken) || session.grantFlow === "client_credentials";
-      if (
-        skewMs > 0 &&
+      const shouldRefresh =
         canRefresh &&
         session.expiresAt !== undefined &&
-        session.expiresAt - Date.now() <= skewMs
-      ) {
-        const refreshed = await refreshSession(identity, ctx?.signal).catch(() => null);
-        if (refreshed) return refreshed;
+        (isExpired || (skewMs > 0 && session.expiresAt - now <= skewMs));
+
+      if (shouldRefresh) {
+        try {
+          const refreshed = await refreshSession(identity, ctx?.signal);
+          // `null` means the session was revoked/cleared (`invalid_grant`) or logged out — fail closed.
+          return refreshed;
+        } catch (error) {
+          if (
+            ctx?.signal?.aborted ||
+            (error instanceof NetworkError && error.subtype === "cancelled")
+          ) {
+            throw error;
+          }
+          // Transient network/5xx during proactive refresh: keep using token only if it has not yet expired.
+          return isExpired ? null : identity;
+        }
       }
+
+      // Fail closed on already-expired non-refreshable sessions.
+      if (isExpired) return null;
       return identity;
     },
     async refresh(failed, ctx) {
@@ -365,7 +331,7 @@ export function createOAuth21Manager(options: OAuth21ManagerOptions): OAuth21Man
 
     if (inferredFlow === "client_credentials") {
       const token = await client.requestClientCredentials({ scope, signal: loginOpts.signal });
-      const identity = await persistToken(token, inferredFlow, loginOpts.signal);
+      const identity = await persistToken(token, inferredFlow, scope, loginOpts.signal);
       return { status: "authenticated", identity, flow: inferredFlow };
     }
 
@@ -412,7 +378,7 @@ export function createOAuth21Manager(options: OAuth21ManagerOptions): OAuth21Man
           redirectUri: callback.redirectUri,
           signal: loginOpts.signal,
         });
-        const identity = await persistToken(token, inferredFlow, loginOpts.signal);
+        const identity = await persistToken(token, inferredFlow, scope, loginOpts.signal);
         return { status: "authenticated", identity, flow: inferredFlow };
       } finally {
         callback.close();
@@ -431,6 +397,12 @@ export function createOAuth21Manager(options: OAuth21ManagerOptions): OAuth21Man
         signal: loginOpts.signal,
       });
       if (loginOpts.noWait) {
+        if (scope !== undefined) {
+          await updateDeviceScopes(device.device_code, loginOpts.signal, {
+            scope,
+            expiresAt: Date.now() + device.expires_in * 1000,
+          });
+        }
         return { status: "pending_device_authorization", device };
       }
       loginOpts.onDevicePrompt?.(device);
@@ -443,24 +415,29 @@ export function createOAuth21Manager(options: OAuth21ManagerOptions): OAuth21Man
     if (newlyIssued) {
       const initialWait = options.deviceInitialPollDelayMs ?? intervalSec * 1000;
       if (initialWait > 0) {
-        await sleepWithSignal(
+        await sleepAbortable(
           Math.min(initialWait, Math.max(0, expiresAt - Date.now())),
           loginOpts.signal,
+          "Device login cancelled",
         );
       }
     }
 
     while (Date.now() < expiresAt) {
       if (loginOpts.signal?.aborted) {
-        throw new NetworkError({
-          subtype: "cancelled",
-          message: "Device login cancelled",
-          retryable: false,
-        });
+        throw makeCancelledError("Device login cancelled", loginOpts.signal.reason);
       }
       const polled = await client.pollDeviceToken(deviceCode, loginOpts.signal);
       if (polled.status === "ok") {
-        const identity = await persistToken(polled.token, "device", loginOpts.signal);
+        const original = newlyIssued
+          ? undefined
+          : await updateDeviceScopes(deviceCode, loginOpts.signal);
+        const identity = await persistToken(
+          polled.token,
+          "device",
+          original ?? scope,
+          loginOpts.signal,
+        );
         return { status: "authenticated", identity, flow: "device" };
       }
       if (polled.status === "slow_down") {
@@ -473,7 +450,11 @@ export function createOAuth21Manager(options: OAuth21ManagerOptions): OAuth21Man
       }
       const remaining = expiresAt - Date.now();
       if (remaining <= 0) break;
-      await sleepWithSignal(Math.min(intervalSec * 1000, remaining), loginOpts.signal);
+      await sleepAbortable(
+        Math.min(intervalSec * 1000, remaining),
+        loginOpts.signal,
+        "Device login cancelled",
+      );
     }
 
     throw new AuthenticationError({
@@ -603,38 +584,4 @@ function sessionToIdentity(session: StoredOAuthSession): AuthIdentity {
     ...(session.expiresAt !== undefined ? { expiresAt: session.expiresAt } : {}),
     sessionId: session.sessionId,
   };
-}
-
-function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  if (!signal) return Bun.sleep(ms);
-  return new Promise((resolve, reject) => {
-    if (signal.aborted) {
-      reject(
-        new NetworkError({
-          subtype: "cancelled",
-          message: "Device login cancelled",
-          retryable: false,
-          cause: signal.reason,
-        }),
-      );
-      return;
-    }
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(
-        new NetworkError({
-          subtype: "cancelled",
-          message: "Device login cancelled",
-          retryable: false,
-          cause: signal.reason,
-        }),
-      );
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }

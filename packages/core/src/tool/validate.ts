@@ -8,7 +8,9 @@ const MAX_DEPTH = 64;
 const UNSAFE_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 
 export function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 /** Fast, safe JSON parsing using native JSON.parse + byte limit + prototype pollution guard. */
@@ -103,51 +105,126 @@ export async function validateToolInput(
   return value;
 }
 
-function resolveRef(root: JsonSchema, ref: string): JsonSchema | null {
-  if (!ref.startsWith("#/")) return null;
-  const parts = ref
-    .slice(2)
-    .split("/")
-    .map((p) => p.replace(/~1/g, "/").replace(/~0/g, "~"));
-  let cursor: unknown = root;
-  for (const part of parts) {
-    if (!isPlainRecord(cursor) || !Object.hasOwn(cursor, part)) return null;
-    cursor = cursor[part];
+type SchemaNode = JsonSchema | boolean;
+
+/** Check one candidate against a subschema, keeping references rooted in the tool schema. */
+export function matchesJsonSchema(root: JsonSchema, schema: SchemaNode, value: unknown): boolean {
+  const issues: Array<{ path: string; message: string }> = [];
+  validateJsonSchemaNode(root, schema, value, "", issues, 0);
+  return issues.length === 0;
+}
+
+function isSchemaNode(value: unknown): value is SchemaNode {
+  return typeof value === "boolean" || isPlainRecord(value);
+}
+
+/** Object schemas expose properties and type information to CLI consumers. */
+export function resolveJsonPointerRef(root: JsonSchema, ref: string): JsonSchema | null {
+  const target = resolveSchemaRef(root, ref);
+  return isPlainRecord(target) ? target : null;
+}
+
+/** Schemas evaluated at one input location. Never descend into properties or array items. */
+export function schemasAtValue(
+  root: JsonSchema,
+  schema: JsonSchema = root,
+  includeAlternatives = true,
+): ReadonlySet<JsonSchema> {
+  const seen = new Set([schema]);
+  const keywords = includeAlternatives ? ["allOf", "anyOf", "oneOf"] : ["allOf"];
+  for (const node of seen) {
+    if (typeof node.$ref === "string") {
+      const target = resolveJsonPointerRef(root, node.$ref);
+      if (target) seen.add(target);
+    }
+    for (const keyword of keywords) {
+      const branches = node[keyword];
+      if (Array.isArray(branches)) {
+        for (const branch of branches) if (isPlainRecord(branch)) seen.add(branch);
+      }
+    }
   }
-  return isPlainRecord(cursor) ? cursor : null;
+  return seen;
+}
+
+function resolveSchemaRef(root: JsonSchema, ref: string): SchemaNode | null {
+  if (ref === "#") return root;
+  if (!ref.startsWith("#")) return null;
+  let pointer: string;
+  try {
+    pointer = decodeURIComponent(ref.slice(1));
+  } catch {
+    return null;
+  }
+  if (!pointer.startsWith("/")) return null;
+  let cursor: unknown = root;
+  for (const token of pointer.slice(1).split("/")) {
+    if (/~(?![01])/.test(token)) return null;
+    const part = token.replace(/~1/g, "/").replace(/~0/g, "~");
+    if (Array.isArray(cursor)) {
+      if (!/^(?:0|[1-9]\d*)$/.test(part) || !Object.hasOwn(cursor, part)) return null;
+      cursor = cursor[Number(part)];
+    } else {
+      if (!isPlainRecord(cursor) || !Object.hasOwn(cursor, part)) return null;
+      cursor = cursor[part];
+    }
+  }
+  return isSchemaNode(cursor) ? cursor : null;
 }
 
 function validateJsonSchemaNode(
   root: JsonSchema,
-  schema: JsonSchema,
+  schema: SchemaNode,
   value: unknown,
   path: string,
   issues: Array<{ path: string; message: string }>,
   depth: number,
+  activeRefs: ReadonlySet<string> = new Set(),
 ): void {
-  if (issues.length >= MAX_ISSUES || depth > MAX_DEPTH) return;
+  if (issues.length >= MAX_ISSUES) return;
   const label = path || "input";
+  if (typeof schema === "boolean") {
+    if (!schema) issues.push({ path: label, message: `${label} is disallowed by the schema` });
+    return;
+  }
+  if (depth > MAX_DEPTH) {
+    issues.push({ path: label, message: `${label} exceeds maximum schema validation depth` });
+    return;
+  }
 
   if (typeof schema.$ref === "string") {
-    const target = resolveRef(root, schema.$ref);
-    if (target) validateJsonSchemaNode(root, target, value, path, issues, depth + 1);
-    return;
+    if (activeRefs.has(schema.$ref)) {
+      issues.push({ path: label, message: `${label} references cyclic schema "${schema.$ref}"` });
+      return;
+    }
+    const target = resolveSchemaRef(root, schema.$ref);
+    if (target === null) {
+      issues.push({
+        path: label,
+        message: `${label} references unresolved schema "${schema.$ref}"`,
+      });
+      return;
+    }
+    const nextRefs = new Set(activeRefs);
+    nextRefs.add(schema.$ref);
+    validateJsonSchemaNode(root, target, value, path, issues, depth + 1, nextRefs);
+    // Continue evaluating sibling keywords per JSON Schema 2019-09 / 2020-12.
   }
 
   if (Array.isArray(schema.allOf)) {
     for (const branch of schema.allOf) {
       if (issues.length >= MAX_ISSUES) return;
-      if (isPlainRecord(branch)) {
-        validateJsonSchemaNode(root, branch, value, path, issues, depth + 1);
+      if (isSchemaNode(branch)) {
+        validateJsonSchemaNode(root, branch, value, path, issues, depth + 1, activeRefs);
       }
     }
   }
 
   if (Array.isArray(schema.anyOf)) {
     const matched = schema.anyOf.some((branch) => {
-      if (!isPlainRecord(branch)) return false;
+      if (!isSchemaNode(branch)) return false;
       const sub: Array<{ path: string; message: string }> = [];
-      validateJsonSchemaNode(root, branch, value, path, sub, depth + 1);
+      validateJsonSchemaNode(root, branch, value, path, sub, depth + 1, activeRefs);
       return sub.length === 0;
     });
     if (!matched) {
@@ -159,9 +236,9 @@ function validateJsonSchemaNode(
   if (Array.isArray(schema.oneOf)) {
     let matches = 0;
     for (const branch of schema.oneOf) {
-      if (!isPlainRecord(branch)) continue;
+      if (!isSchemaNode(branch)) continue;
       const sub: Array<{ path: string; message: string }> = [];
-      validateJsonSchemaNode(root, branch, value, path, sub, depth + 1);
+      validateJsonSchemaNode(root, branch, value, path, sub, depth + 1, activeRefs);
       if (sub.length === 0) matches++;
     }
     if (matches !== 1) {
@@ -170,13 +247,16 @@ function validateJsonSchemaNode(
     }
   }
 
-  if (Object.hasOwn(schema, "const") && !Object.is(value, schema.const)) {
+  if (Object.hasOwn(schema, "const") && !jsonDeepEqual(value, schema.const)) {
     issues.push({ path: label, message: `${label} must equal ${JSON.stringify(schema.const)}` });
     return;
   }
 
-  if (Array.isArray(schema.enum) && !schema.enum.includes(value)) {
-    issues.push({ path: label, message: `${label} must be one of ${schema.enum.join(", ")}` });
+  if (Array.isArray(schema.enum) && !schema.enum.some((entry) => jsonDeepEqual(value, entry))) {
+    issues.push({
+      path: label,
+      message: `${label} must be one of ${schema.enum.map((e) => JSON.stringify(e)).join(", ")}`,
+    });
     return;
   }
 
@@ -187,18 +267,26 @@ function validateJsonSchemaNode(
   }
 
   if (typeof value === "string") {
-    if (typeof schema.minLength === "number" && value.length < schema.minLength) {
-      issues.push({
-        path: label,
-        message: `${label} must have at least ${schema.minLength} chars`,
-      });
-    }
-    if (typeof schema.maxLength === "number" && value.length > schema.maxLength) {
-      issues.push({ path: label, message: `${label} must have at most ${schema.maxLength} chars` });
+    if (typeof schema.minLength === "number" || typeof schema.maxLength === "number") {
+      // String iteration counts Unicode code points without allocating an array.
+      let length = 0;
+      for (const _point of value) length++;
+      if (typeof schema.minLength === "number" && length < schema.minLength) {
+        issues.push({
+          path: label,
+          message: `${label} must have at least ${schema.minLength} chars`,
+        });
+      }
+      if (typeof schema.maxLength === "number" && length > schema.maxLength) {
+        issues.push({
+          path: label,
+          message: `${label} must have at most ${schema.maxLength} chars`,
+        });
+      }
     }
     if (typeof schema.pattern === "string") {
       try {
-        if (!new RegExp(schema.pattern).test(value)) {
+        if (!new RegExp(schema.pattern, "u").test(value)) {
           issues.push({
             path: label,
             message: `${label} does not match pattern ${schema.pattern}`,
@@ -238,9 +326,12 @@ function validateJsonSchemaNode(
     if (typeof schema.maxItems === "number" && value.length > schema.maxItems) {
       issues.push({ path: label, message: `${label} must have at most ${schema.maxItems} items` });
     }
-    if (isPlainRecord(schema.items)) {
-      for (let i = 0; i < value.length && issues.length < MAX_ISSUES; i++) {
-        validateJsonSchemaNode(root, schema.items, value[i], `${label}[${i}]`, issues, depth + 1);
+    const prefix = Array.isArray(schema.prefixItems) ? schema.prefixItems : [];
+    const limit = isSchemaNode(schema.items) ? value.length : Math.min(prefix.length, value.length);
+    for (let i = 0; i < limit && issues.length < MAX_ISSUES; i++) {
+      const item = i < prefix.length ? prefix[i] : schema.items;
+      if (isSchemaNode(item)) {
+        validateJsonSchemaNode(root, item, value[i], `${label}[${i}]`, issues, depth + 1);
       }
     }
     return;
@@ -263,7 +354,7 @@ function validateJsonSchemaNode(
       if (entry === undefined) continue;
       const fieldPath = path ? `${path}.${key}` : key;
       const propSchema = Object.hasOwn(properties, key) ? properties[key] : undefined;
-      if (isPlainRecord(propSchema)) {
+      if (isSchemaNode(propSchema)) {
         validateJsonSchemaNode(root, propSchema, entry, fieldPath, issues, depth + 1);
       } else if (schema.additionalProperties === false) {
         issues.push({ path: fieldPath, message: `Unknown field "${fieldPath}"` });
@@ -279,6 +370,35 @@ function validateJsonSchemaNode(
       }
     }
   }
+}
+
+function jsonDeepEqual(a: unknown, b: unknown, depth = 0): boolean {
+  if (depth > MAX_DEPTH) return false;
+  if (a === b) return true; // Handles primitives and -0 === 0 per JSON Schema equality.
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!jsonDeepEqual(a[i], b[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  const aKeys = Object.keys(a as Record<string, unknown>);
+  const bKeys = Object.keys(b as Record<string, unknown>);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (!Object.hasOwn(b, key)) return false;
+    if (
+      !jsonDeepEqual(
+        (a as Record<string, unknown>)[key],
+        (b as Record<string, unknown>)[key],
+        depth + 1,
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function directTypes(schema: JsonSchema): string[] {

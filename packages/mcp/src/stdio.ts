@@ -21,23 +21,57 @@ export interface StdioMcpHandle {
 
 /** Start a local stdio MCP server wired to the runtime (reuses local OAuth 2.1 session). */
 export async function startStdioMcp(options: StdioMcpOptions): Promise<StdioMcpHandle> {
+  const stdinStream = options.stdin ?? process.stdin;
   const server = createMcpServer(options, "mcp-stdio");
-  const transport = new StdioServerTransport(options.stdin, options.stdout);
+  const transport = new StdioServerTransport(stdinStream, options.stdout);
 
   let resolveClosed!: () => void;
   const closed = new Promise<void>((resolve) => {
     resolveClosed = resolve;
   });
 
-  transport.onclose = () => resolveClosed();
-  await server.connect(transport);
+  let closing: Promise<void> | undefined;
 
-  const onAbort = () => {
-    void server.close().finally(() => resolveClosed());
+  const detachListeners = () => {
+    options.signal?.removeEventListener("abort", onShutdownSignal);
+    stdinStream.off("end", onStdinEnded);
+    stdinStream.off("close", onStdinEnded);
   };
-  if (options.signal) {
-    if (options.signal.aborted) onAbort();
-    else options.signal.addEventListener("abort", onAbort, { once: true });
+
+  const shutdown = (): Promise<void> => {
+    if (!closing) {
+      detachListeners();
+      closing = server
+        .close()
+        .catch(() => {})
+        .finally(() => resolveClosed());
+    }
+    return closing;
+  };
+
+  const onShutdownSignal = () => {
+    void shutdown();
+  };
+  const onStdinEnded = () => {
+    void shutdown();
+  };
+
+  transport.onclose = () => {
+    detachListeners();
+    resolveClosed();
+  };
+
+  if (options.signal?.aborted) {
+    resolveClosed();
+  } else {
+    await server.connect(transport);
+    if (options.signal?.aborted || stdinStream.readableEnded || stdinStream.destroyed) {
+      await shutdown();
+    } else {
+      options.signal?.addEventListener("abort", onShutdownSignal, { once: true });
+      stdinStream.once("end", onStdinEnded);
+      stdinStream.once("close", onStdinEnded);
+    }
   }
 
   return {
@@ -54,9 +88,7 @@ export async function startStdioMcp(options: StdioMcpOptions): Promise<StdioMcpH
       await server.server.sendToolListChanged();
     },
     async close() {
-      options.signal?.removeEventListener("abort", onAbort);
-      await server.close();
-      resolveClosed();
+      await shutdown();
     },
   };
 }

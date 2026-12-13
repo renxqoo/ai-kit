@@ -1,12 +1,14 @@
 import type { AuthResolver } from "@ai-kit/core/auth-bearer";
+import { selectFromCatalog } from "@ai-kit/core/catalog";
 import { ApiError, serializeError, toAiKitError, ValidationError } from "@ai-kit/core/errors";
 import type { ToolRuntime } from "@ai-kit/core/runtime";
 import {
   filterToolsByQuery,
   isPlainRecord,
+  schemasAtValue,
   type JsonSchema,
   type ToolDescriptor,
-} from "@ai-kit/core/tool";
+} from "@ai-kit/core/tool-contract";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import {
@@ -22,6 +24,8 @@ export const META_TOOL_DESCRIBE = "describe_tool";
 export const META_TOOL_INVOKE = "invoke_tool";
 
 const DEFAULT_ADAPTIVE_THRESHOLD = 25;
+type ToolList = Awaited<ReturnType<ToolRuntime["listTools"]>>;
+type RoutedCatalog = { listed: ToolList; refreshed: boolean };
 
 /** Race-free per-request AuthResolver side table keyed by SDK `AuthInfo` object identity. */
 const authResolvers = new WeakMap<AuthInfo, AuthResolver>();
@@ -31,18 +35,25 @@ export function attachAuthResolver(info: AuthInfo, resolver: AuthResolver): Auth
   return info;
 }
 
-/** Convert canonical dot tool name (`orders.list`) to MCP-safe identifier (`orders_list`). */
+/** Standard names use dots as separators. Custom names with literal underscores
+ * use a disjoint, escaped namespace independent of other enabled tools. */
 export function toMcpToolName(canonicalName: string): string {
-  return canonicalName.replace(/\./g, "_");
+  if (canonicalName.includes("_") || canonicalName.startsWith(".")) {
+    return "__" + canonicalName.replaceAll("_", "_u").replaceAll(".", "_d");
+  }
+  return canonicalName.replaceAll(".", "_");
 }
 
-/** Build an `McpServer` wired dynamically to `@ai-kit/core`'s `ToolRuntime`. */
+/** Build a stateless, race-free `McpServer` wired dynamically to `@ai-kit/core`'s `ToolRuntime`. */
 export function createMcpServer(
   options: McpServerBridgeOptions,
   channel: "mcp-stdio" | "mcp-http",
 ): McpServer {
   const mode = options.mode ?? "adaptive";
-  const threshold = options.adaptiveThreshold ?? DEFAULT_ADAPTIVE_THRESHOLD;
+  const threshold =
+    typeof options.adaptiveThreshold === "number" && Number.isFinite(options.adaptiveThreshold)
+      ? Math.max(0, Math.floor(options.adaptiveThreshold))
+      : DEFAULT_ADAPTIVE_THRESHOLD;
 
   // Register tool capabilities & handlers on `mcpServer.server` directly (rather than passing
   // `capabilities.tools` to `McpServer`) so dynamic per-account catalogs stay in full control.
@@ -54,31 +65,22 @@ export function createMcpServer(
     tools: { listChanged: true },
   });
 
-  // Per-server mappings refreshed on tools/list
-  let mcpToCanonical = new Map<string, string>();
-  let exposedAsMeta = mode === "meta";
-
   const resolveAuth = (authInfo?: AuthInfo): AuthResolver | undefined =>
     (authInfo ? authResolvers.get(authInfo) : undefined) ?? options.auth;
 
   mcpServer.server.setRequestHandler(ListToolsRequestSchema, async (_req, extra) => {
     const { tools } = await options.runtime.listTools(resolveAuth(extra.authInfo), {
       signal: extra.signal,
+      allowOffline: true,
     });
 
-    const maps = buildMcpNameMaps(tools);
-    mcpToCanonical = maps.mcpToCanonical;
-
     const useMeta = mode === "meta" || (mode === "adaptive" && tools.length > threshold);
-    exposedAsMeta = useMeta;
     if (useMeta) {
       return { tools: buildMetaTools(tools.length) };
     }
 
     return {
-      tools: tools.map((tool) =>
-        descriptorToMcpTool(tool, maps.canonicalToMcp.get(tool.name) ?? toMcpToolName(tool.name)),
-      ),
+      tools: tools.map((tool) => descriptorToMcpTool(tool, toMcpToolName(tool.name))),
     };
   });
 
@@ -96,55 +98,65 @@ export function createMcpServer(
         const rawArgs = req.params.arguments ?? {};
         const auth = resolveAuth(extra.authInfo);
 
-        // Only intercept meta-tools when operating in meta mode (or adaptive mode above threshold),
-        // so direct-mode business tools named `search.tools` / `describe.tool` / `invoke.tool` are never hijacked.
         const isMetaCall =
           requestedName === META_TOOL_SEARCH ||
           requestedName === META_TOOL_DESCRIBE ||
           requestedName === META_TOOL_INVOKE;
 
-        if (isMetaCall) {
-          let shouldHandleAsMeta = mode === "meta" || exposedAsMeta;
-          if (!shouldHandleAsMeta && mode === "adaptive") {
-            const { tools } = await options.runtime.listTools(auth, { signal: extra.signal });
-            shouldHandleAsMeta = tools.length > threshold;
-            exposedAsMeta = shouldHandleAsMeta;
-          }
-          if (shouldHandleAsMeta) {
-            if (requestedName === META_TOOL_SEARCH) {
-              return await handleMetaSearch(options.runtime, rawArgs, auth, extra.signal);
-            }
-            if (requestedName === META_TOOL_DESCRIBE) {
-              return await handleMetaDescribe(options.runtime, rawArgs, auth, extra.signal);
-            }
-            return await handleMetaInvoke(options.runtime, rawArgs, auth, channel, extra.signal);
-          }
+        const dispatchMeta = (snapshot?: RoutedCatalog) =>
+          dispatchMetaCall(
+            requestedName,
+            options.runtime,
+            rawArgs,
+            auth,
+            channel,
+            extra.signal,
+            snapshot,
+          );
+
+        if (isMetaCall && mode === "meta") return await dispatchMeta();
+
+        // Re-evaluate the adaptive threshold if a cached miss loads a new catalog.
+        const { listed, match, refreshed } = await selectFromCatalog(
+          (refresh) =>
+            options.runtime.listTools(auth, {
+              signal: extra.signal,
+              refresh,
+              allowOffline: !refresh,
+            }),
+          (tools) => {
+            if (isMetaCall && mode === "adaptive" && tools.length > threshold)
+              return "meta" as const;
+            const dotted = requestedName.includes(".");
+            return tools.find(
+              (tool) => (dotted ? tool.name : toMcpToolName(tool.name)) === requestedName,
+            );
+          },
+        );
+        if (match === "meta") return await dispatchMeta({ listed, refreshed });
+        if (!match) {
+          throw new ApiError({
+            subtype: "tool_not_found",
+            code: 404,
+            message: `Unknown or unavailable tool "${requestedName}"`,
+            hint: "Call tools/list to inspect currently enabled tools",
+          });
         }
 
-        // Direct tool invocation: resolve MCP name back to canonical tool name & descriptor in one pass.
-        const listed = await options.runtime.listTools(auth, { signal: extra.signal });
-        const maps = buildMcpNameMaps(listed.tools);
-        mcpToCanonical = maps.mcpToCanonical;
-        const canonical = mcpToCanonical.get(requestedName) ?? requestedName;
-        const descriptor = listed.tools.find((t) => t.name === canonical);
-
-        const { cleanInput, dryRun, confirmed, idempotencyKey } = extractControlArgs(
-          rawArgs,
-          descriptor,
+        const { cleanInput, ...controls } = extractControlArgs(rawArgs, match);
+        return formatInvokeResult(
+          await options.runtime.invoke({
+            tool: match.name,
+            descriptor: match,
+            catalogVersion: listed.version,
+            offlineError: listed.offlineError,
+            input: cleanInput,
+            auth,
+            channel,
+            ...controls,
+            signal: extra.signal,
+          }),
         );
-        const result = await options.runtime.invoke({
-          tool: canonical,
-          ...(descriptor ? { descriptor, catalogVersion: listed.version } : {}),
-          input: cleanInput,
-          auth,
-          channel,
-          dryRun,
-          confirmed,
-          idempotencyKey,
-          signal: extra.signal,
-        });
-
-        return formatInvokeResult(result);
       } catch (error) {
         return errorResult(serializeError(toAiKitError(error)));
       }
@@ -154,17 +166,106 @@ export function createMcpServer(
   return mcpServer;
 }
 
-async function handleMetaSearch(
+function assertOptionalBoolean(value: unknown, param: string): boolean {
+  if (value === undefined) return false;
+  if (typeof value !== "boolean") {
+    throw new ValidationError({
+      subtype: "invalid_argument",
+      message: `\`${param}\` must be a boolean`,
+      details: { param },
+    });
+  }
+  return value;
+}
+
+function assertOptionalString(value: unknown, param: string): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") {
+    throw new ValidationError({
+      subtype: "invalid_argument",
+      message: `\`${param}\` must be a string`,
+      details: { param },
+    });
+  }
+  return value;
+}
+
+async function dispatchMetaCall(
+  method: string,
   runtime: ToolRuntime,
   args: Record<string, unknown>,
   auth: AuthResolver | undefined,
+  channel: "mcp-stdio" | "mcp-http",
   signal: AbortSignal | undefined,
+  snapshot?: RoutedCatalog,
 ): Promise<CallToolResult> {
-  const query = typeof args.query === "string" ? args.query : "";
-  const group = typeof args.group === "string" ? args.group.trim() : "";
-  const refresh = args.refresh === true;
+  const search = method === META_TOOL_SEARCH;
+  const invoke = method === META_TOOL_INVOKE;
+  const refresh = !invoke && assertOptionalBoolean(args.refresh, "refresh");
+  const name = search ? "" : (assertOptionalString(args.name, "name") ?? "").trim();
+  if (!search && !name) {
+    throw new ValidationError({
+      subtype: "missing_required",
+      message: `\`name\` is required for ${method}`,
+      details: { param: "name" },
+    });
+  }
+  if (invoke && args.input !== undefined && !isPlainRecord(args.input)) {
+    throw new ValidationError({
+      subtype: "invalid_argument",
+      message: "`input` for invoke_tool must be a JSON object",
+      details: { param: "input" },
+    });
+  }
+  const controls = invoke
+    ? {
+        dryRun: assertOptionalBoolean(args.dryRun, "dryRun"),
+        confirmed: assertOptionalBoolean(args.confirmed, "confirmed"),
+        idempotencyKey: assertOptionalString(args.idempotencyKey, "idempotencyKey"),
+      }
+    : undefined;
 
-  const listed = await runtime.listTools(auth, { refresh, signal });
+  // Explicit refresh must not silently return a stale or partial list. Adaptive
+  // routing may already have fetched an authoritative snapshot for this call.
+  if (refresh && snapshot?.listed.offlineError) throw snapshot.listed.offlineError;
+  const useSnapshot =
+    snapshot && (snapshot.refreshed || !refresh || snapshot.listed.fromCache === false);
+  const load = (force: boolean) =>
+    runtime.listTools(auth, { refresh: force, signal, allowOffline: !force });
+  const initial = useSnapshot ? snapshot.listed : await load(refresh);
+  if (search) return formatMetaSearch(initial, args);
+  const { listed, match: descriptor } = await selectFromCatalog(
+    load,
+    (tools) => tools.find((tool) => tool.name === name),
+    { initial, refresh: refresh || snapshot?.refreshed },
+  );
+  if (!descriptor) {
+    throw new ApiError({
+      subtype: "tool_not_found",
+      code: 404,
+      message: `Unknown or unavailable tool "${name}"`,
+      hint: "Call search_tools with refresh: true to inspect currently enabled tools",
+    });
+  }
+  if (!invoke) return okResult({ ok: true, tool: META_TOOL_DESCRIBE, data: descriptor });
+  return formatInvokeResult(
+    await runtime.invoke({
+      tool: name,
+      descriptor,
+      catalogVersion: listed.version,
+      offlineError: listed.offlineError,
+      input: isPlainRecord(args.input) ? args.input : {},
+      auth,
+      channel,
+      ...controls,
+      signal,
+    }),
+  );
+}
+
+function formatMetaSearch(listed: ToolList, args: Record<string, unknown>): CallToolResult {
+  const query = assertOptionalString(args.query, "query") ?? "";
+  const group = (assertOptionalString(args.group, "group") ?? "").trim();
   let matched = query ? filterToolsByQuery(listed.tools, query) : listed.tools;
   if (group) {
     matched = matched.filter((t) => t.group === group);
@@ -184,83 +285,6 @@ async function handleMetaSearch(
       catalogVersion: listed.version,
     },
   });
-}
-
-async function handleMetaDescribe(
-  runtime: ToolRuntime,
-  args: Record<string, unknown>,
-  auth: AuthResolver | undefined,
-  signal: AbortSignal | undefined,
-): Promise<CallToolResult> {
-  const name = typeof args.name === "string" ? args.name.trim() : "";
-  const refresh = args.refresh === true;
-  if (!name) {
-    throw new ValidationError({
-      subtype: "missing_required",
-      message: "`name` is required for describe_tool",
-      details: { param: "name" },
-    });
-  }
-  const tool = await runtime.describeTool(name, auth, { refresh, signal });
-  if (!tool) {
-    return errorResult(
-      serializeError(
-        new ApiError({
-          subtype: "tool_not_found",
-          code: 404,
-          message: `Unknown or unavailable tool "${name}"`,
-          hint: "Call search_tools with refresh: true to inspect currently enabled tools",
-        }),
-      ),
-    );
-  }
-  return okResult({
-    ok: true,
-    tool: META_TOOL_DESCRIBE,
-    data: tool,
-  });
-}
-
-async function handleMetaInvoke(
-  runtime: ToolRuntime,
-  args: Record<string, unknown>,
-  auth: AuthResolver | undefined,
-  channel: "mcp-stdio" | "mcp-http",
-  signal: AbortSignal | undefined,
-): Promise<CallToolResult> {
-  const name = typeof args.name === "string" ? args.name.trim() : "";
-  if (!name) {
-    throw new ValidationError({
-      subtype: "missing_required",
-      message: "`name` is required for invoke_tool",
-      details: { param: "name" },
-    });
-  }
-  if (args.input !== undefined && !isPlainRecord(args.input)) {
-    throw new ValidationError({
-      subtype: "invalid_argument",
-      message: "`input` for invoke_tool must be a JSON object",
-      details: { param: "input" },
-    });
-  }
-  if (args.idempotencyKey !== undefined && typeof args.idempotencyKey !== "string") {
-    throw new ValidationError({
-      subtype: "invalid_argument",
-      message: "`idempotencyKey` must be a string",
-      details: { param: "idempotencyKey" },
-    });
-  }
-  const result = await runtime.invoke({
-    tool: name,
-    input: args.input ?? {},
-    auth,
-    channel,
-    dryRun: args.dryRun === true,
-    confirmed: args.confirmed === true,
-    idempotencyKey: args.idempotencyKey,
-    signal,
-  });
-  return formatInvokeResult(result);
 }
 
 function formatInvokeResult(result: Awaited<ReturnType<ToolRuntime["invoke"]>>): CallToolResult {
@@ -292,9 +316,92 @@ function errorResult(error: unknown): CallToolResult {
   };
 }
 
+const CONTROL_ARGS = ["_dryRun", "_confirm", "_idempotencyKey"];
+
+// A recursive child must keep referring to the business schema, without controls.
+function referencesRoot(root: JsonSchema): boolean {
+  const pending = new Set([root]);
+  for (const node of pending) {
+    for (const schema of schemasAtValue(root, node)) {
+      if (schema.$ref === "#") return true;
+      if (isPlainRecord(schema.properties)) {
+        for (const field of Object.values(schema.properties)) {
+          if (isPlainRecord(field)) pending.add(field);
+        }
+      }
+      if (isPlainRecord(schema.additionalProperties)) pending.add(schema.additionalProperties);
+      if (isPlainRecord(schema.items)) pending.add(schema.items);
+      if (Array.isArray(schema.prefixItems)) {
+        for (const item of schema.prefixItems) if (isPlainRecord(item)) pending.add(item);
+      }
+    }
+  }
+  return false;
+}
+
+// Only follow schemas evaluated against the same object. A property's nested
+// children have a separate namespace and cannot collide with top-level controls.
+function directArguments(tool: ToolDescriptor) {
+  const names = new Set<string>();
+  let needsIsolation = false;
+  for (const schema of schemasAtValue(tool.inputSchema)) {
+    if (isPlainRecord(schema.properties)) {
+      for (const key of Object.keys(schema.properties)) names.add(key);
+    }
+    if (Array.isArray(schema.required)) {
+      for (const key of schema.required) if (typeof key === "string") names.add(key);
+    }
+    // Adding top-level controls does not open a closed schema in a separate
+    // $ref or composition branch, even if the controls have distinct names.
+    if (
+      schema !== tool.inputSchema &&
+      (schema.additionalProperties === false ||
+        isPlainRecord(schema.additionalProperties) ||
+        schema.unevaluatedProperties === false)
+    ) {
+      needsIsolation = true;
+    }
+    // Even a declared extra property breaks equality with a whole-object literal.
+    for (const literal of [schema.const, ...(Array.isArray(schema.enum) ? schema.enum : [])]) {
+      if (!isPlainRecord(literal)) continue;
+      needsIsolation = true;
+      for (const key of Object.keys(literal)) names.add(key);
+    }
+  }
+
+  // Keep write controls at the top level. Choose a wrapper name that cannot
+  // match any existing business field sent by a formerly flat caller.
+  let envelope: string | undefined;
+  const policy = tool.policy;
+  const publishesControls =
+    policy.mode === "write" &&
+    (policy.dryRun || policy.idempotency || policy.confirmation === "required");
+  if (
+    policy.mode === "write" &&
+    (CONTROL_ARGS.some((key) => names.has(key)) ||
+      (publishesControls && (needsIsolation || referencesRoot(tool.inputSchema))))
+  ) {
+    envelope = "input";
+    while (names.has(envelope)) envelope = "_" + envelope;
+  }
+  return { envelope, names };
+}
+
 function descriptorToMcpTool(tool: ToolDescriptor, mcpName: string): McpTool {
-  const baseSchema = cloneObjectSchema(tool.inputSchema);
-  const props = { ...(baseSchema.properties as Record<string, unknown>) };
+  const { envelope: key } = directArguments(tool);
+  const baseSchema: JsonSchema = key
+    ? {
+        // A nested schema needs its own resource ID to keep local $refs rooted there.
+        properties: {
+          [key]: { $id: `urn:ai-kit:input:${mcpName}`, ...tool.inputSchema, type: "object" },
+        },
+        required: [key],
+        additionalProperties: false,
+      }
+    : tool.inputSchema;
+  const props: Record<string, unknown> = isPlainRecord(baseSchema.properties)
+    ? { ...baseSchema.properties }
+    : {};
 
   if (tool.policy.mode === "write") {
     if (tool.policy.dryRun) {
@@ -327,7 +434,7 @@ function descriptorToMcpTool(tool: ToolDescriptor, mcpName: string): McpTool {
       destructiveHint: tool.policy.mode === "write" && tool.policy.confirmation === "required",
       idempotentHint:
         tool.policy.mode === "read" ||
-        (tool.policy.mode === "write" && Boolean(tool.policy.idempotency)),
+        (tool.policy.mode === "write" && tool.policy.idempotency === "required"),
       openWorldHint: tool.source === "remote",
     },
   };
@@ -393,72 +500,42 @@ function buildMetaTools(totalCount: number): McpTool[] {
 
 function extractControlArgs(
   raw: Record<string, unknown>,
-  descriptor?: ToolDescriptor,
+  descriptor: ToolDescriptor,
 ): {
   cleanInput: Record<string, unknown>;
   dryRun: boolean;
   confirmed: boolean;
   idempotencyKey?: string;
 } {
-  const isWrite = descriptor?.policy.mode === "write";
-  const cleanInput: Record<string, unknown> = {};
+  const { envelope, names } = directArguments(descriptor);
+  let cleanInput: Record<string, unknown> = Object.create(null);
   let dryRun = false;
   let confirmed = false;
   let idempotencyKey: string | undefined;
 
   for (const [key, value] of Object.entries(raw)) {
-    if (isWrite && key === "_dryRun") {
-      if (typeof value !== "boolean") {
-        throw new ValidationError({
-          subtype: "invalid_argument",
-          message: "`_dryRun` must be a boolean",
-          details: { param: "_dryRun" },
-        });
-      }
-      dryRun = value;
-    } else if (isWrite && key === "_confirm") {
-      if (typeof value !== "boolean") {
-        throw new ValidationError({
-          subtype: "invalid_argument",
-          message: "`_confirm` must be a boolean",
-          details: { param: "_confirm" },
-        });
-      }
-      confirmed = value;
-    } else if (isWrite && key === "_idempotencyKey") {
-      if (typeof value !== "string") {
-        throw new ValidationError({
-          subtype: "invalid_argument",
-          message: "`_idempotencyKey` must be a string",
-          details: { param: "_idempotencyKey" },
-        });
-      }
-      idempotencyKey = value;
+    if (!envelope && names.has(key)) {
+      cleanInput[key] = value;
+    } else if (key === "_dryRun") {
+      dryRun = assertOptionalBoolean(value, "_dryRun");
+    } else if (key === "_confirm") {
+      confirmed = assertOptionalBoolean(value, "_confirm");
+    } else if (key === "_idempotencyKey") {
+      idempotencyKey = assertOptionalString(value, "_idempotencyKey");
     } else {
       cleanInput[key] = value;
     }
   }
-  return { cleanInput, dryRun, confirmed, idempotencyKey };
-}
-
-function buildMcpNameMaps(tools: readonly ToolDescriptor[]): {
-  mcpToCanonical: Map<string, string>;
-  canonicalToMcp: Map<string, string>;
-} {
-  const mcpToCanonical = new Map<string, string>();
-  const canonicalToMcp = new Map<string, string>();
-  for (const tool of tools) {
-    let candidate = toMcpToolName(tool.name);
-    if (mcpToCanonical.has(candidate) && mcpToCanonical.get(candidate) !== tool.name) {
-      candidate = `${candidate}__${tool.source}`;
+  if (envelope) {
+    const input = cleanInput[envelope];
+    if (!isPlainRecord(input) || Object.keys(cleanInput).length !== 1) {
+      throw new ValidationError({
+        subtype: "invalid_argument",
+        message: `Place business fields inside "${envelope}" and write controls at the top level`,
+        details: { param: envelope },
+      });
     }
-    mcpToCanonical.set(candidate, tool.name);
-    canonicalToMcp.set(tool.name, candidate);
+    cleanInput = input;
   }
-  return { mcpToCanonical, canonicalToMcp };
-}
-
-function cloneObjectSchema(schema: JsonSchema): Record<string, unknown> {
-  const props = isPlainRecord(schema.properties) ? schema.properties : {};
-  return { ...schema, type: "object", properties: props };
+  return { cleanInput, dryRun, confirmed, idempotencyKey };
 }

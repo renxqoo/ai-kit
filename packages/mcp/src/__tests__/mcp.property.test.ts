@@ -1,11 +1,14 @@
 import { describe, expect, it } from "bun:test";
+import { PassThrough } from "node:stream";
 import {
+  ApiError,
   createHttpCatalog,
   createJwksBearerVerifier,
   createLruCacheStore,
   createRuntime,
   defineTool,
   type AuthIdentity,
+  type CatalogProvider,
 } from "@ai-kit/core";
 import * as z from "zod";
 import { forAll } from "../../../core/src/__tests__/pbt.js";
@@ -14,6 +17,7 @@ import {
   META_TOOL_DESCRIBE,
   META_TOOL_INVOKE,
   META_TOOL_SEARCH,
+  startStdioMcp,
 } from "../index.js";
 
 function mcpHeaders(token?: string, sessionId?: string): Record<string, string> {
@@ -535,5 +539,514 @@ describe("@ai-kit/mcp — Property Tests for Mode Switching, Isolation, SSE, & E
       ((await methodNotAllowedRes.json()) as { ok: boolean; error: { subtype: string } }).error
         .subtype,
     ).toBe("method_not_allowed");
+  });
+
+  describe("P9e — transport lifecycle and dispatch", () => {
+    it("R1: stdio shutdown releases listeners and tolerates every second shutdown event", async () => {
+      const events = ["end", "destroy", "abort", "close"] as const;
+      for (const first of [...events, "pre-abort"] as const) {
+        for (const second of events) {
+          const stdin = new PassThrough();
+          const stdout = new PassThrough();
+          const controller = new AbortController();
+          if (first === "pre-abort") controller.abort();
+          const handle = await startStdioMcp({
+            name: "shutdown",
+            version: "1",
+            runtime: createRuntime(),
+            stdin,
+            stdout,
+            signal: controller.signal,
+          });
+          const stop = {
+            end: () => stdin.end(),
+            destroy: () => stdin.destroy(),
+            abort: () => controller.abort(),
+            close: () => handle.close(),
+          };
+          try {
+            if (first !== "pre-abort") stop[first]();
+            // Each first event must suffice on its own, even before a second shutdown.
+            await expect(handle.closed).resolves.toBeUndefined();
+            await stop[second]();
+            await Promise.all([handle.close(), handle.close()]);
+            for (const event of ["end", "close", "data", "error"]) {
+              expect(stdin.listenerCount(event)).toBe(0);
+            }
+          } finally {
+            await handle.close();
+            stdin.destroy();
+            stdout.destroy();
+          }
+        }
+      }
+    }, 300);
+
+    it("R3a: meta invocation rejects non-boolean controls before executing a write", async () => {
+      let mutations = 0;
+      const writeTool = defineTool({
+        name: "orders.create",
+        description: "Create order",
+        input: z.object({ item: z.string() }),
+        policy: { mode: "write", confirmation: "none", dryRun: true },
+        async run(_ctx, input) {
+          mutations++;
+          return { data: { created: input.item } };
+        },
+      });
+      const mcpMeta = createHttpMcpHandler({
+        name: "meta-bool",
+        version: "1.0.0",
+        runtime: createRuntime({ tools: [writeTool] }),
+        mode: "meta",
+      });
+      for (const badBool of ["true", "false", 1, 0, null, {}]) {
+        for (const field of ["dryRun", "confirmed"] as const) {
+          const resp = (await (
+            await mcpMeta.fetch(
+              new Request("http://127.0.0.1/mcp", {
+                method: "POST",
+                headers: mcpHeaders(),
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 1,
+                  method: "tools/call",
+                  params: {
+                    name: META_TOOL_INVOKE,
+                    arguments: { name: "orders.create", input: { item: "x" }, [field]: badBool },
+                  },
+                }),
+              }),
+            )
+          ).json()) as {
+            result: { isError?: boolean; structuredContent?: { error?: { type?: string } } };
+          };
+          expect(resp.result.isError).toBe(true);
+          expect(resp.result.structuredContent?.error?.type).toBe("validation");
+        }
+      }
+      expect(mutations).toBe(0);
+    });
+
+    it("R8: HTTP request checks, resource metadata and verifier errors survive non-finite options", async () => {
+      let verifyCalls = 0;
+      const secMcp = createHttpMcpHandler({
+        name: "sec-http",
+        version: "1.0.0",
+        runtime: createRuntime({ tools: [] }),
+        stateful: true,
+        maxSessions: Number.NaN,
+        sessionIdleTtlMs: Number.NaN,
+        adaptiveThreshold: Number.NaN,
+        allowedHosts: ["trusted.local:3000"],
+        allowedOrigins: ["https://trusted.local"],
+        oauth: {
+          resource: "https://trusted.local/tenant-a/mcp",
+          authorizationServers: ["https://auth.local"],
+          async verifyBearer() {
+            verifyCalls++;
+            throw new ApiError({
+              subtype: "introspection_rejected",
+              code: 401,
+              retryable: false,
+              message: "SECRET_INTERNAL_DB_HOST_10.0.0.99",
+            });
+          },
+        },
+      });
+      try {
+        const badHost = await secMcp.fetch(
+          new Request("http://evil.local/mcp", {
+            method: "POST",
+            headers: {
+              ...mcpHeaders("tok", "nonexistent"),
+              host: "evil.local",
+              origin: "https://evil.local",
+            },
+            body: "{}",
+          }),
+        );
+        expect(badHost.status).toBe(403);
+        expect(verifyCalls).toBe(0);
+
+        const unauthPrefix = await secMcp.fetch(
+          new Request("http://trusted.local:3000/mcp", {
+            method: "POST",
+            headers: {
+              ...mcpHeaders(),
+              host: "trusted.local:3000",
+              origin: "https://trusted.local",
+            },
+            body: "{}",
+          }),
+        );
+        expect(unauthPrefix.status).toBe(401);
+        expect(unauthPrefix.headers.get("www-authenticate")).toContain(
+          'resource_metadata="https://trusted.local/.well-known/oauth-protected-resource/tenant-a/mcp"',
+        );
+
+        const metaPrefix = await secMcp.fetch(
+          new Request(
+            "http://trusted.local:3000/.well-known/oauth-protected-resource/tenant-a/mcp",
+          ),
+        );
+        expect(metaPrefix.status).toBe(200);
+
+        // Non-retryable verifier failure returns 503 with generic message (zero internal leak) and retryable: false
+        const outage = await secMcp.fetch(
+          new Request("http://trusted.local:3000/mcp", {
+            method: "POST",
+            headers: {
+              ...mcpHeaders("tok"),
+              host: "trusted.local:3000",
+              origin: "https://trusted.local",
+            },
+            body: "{}",
+          }),
+        );
+        expect(outage.status).toBe(503);
+        expect(outage.headers.get("retry-after")).toBeNull();
+        const outageText = await outage.text();
+        expect(outageText).not.toContain("SECRET_INTERNAL_DB_HOST");
+        expect(JSON.parse(outageText).error.retryable).toBe(false);
+      } finally {
+        await secMcp.close();
+      }
+    });
+
+    function createHybridCatalog() {
+      let serverTools = [
+        {
+          name: "docs.list",
+          description: "Docs",
+          inputSchema: { type: "object", properties: {} },
+          policy: { mode: "read" as const },
+        },
+      ];
+      const cat = createHttpCatalog({
+        baseUrl: "https://gw-r10.example",
+        ttlMs: 60_000,
+        fetch: async () => Response.json({ version: `v${serverTools.length}`, tools: serverTools }),
+      });
+      const localOffline = defineTool({
+        name: "local.diag",
+        description: "Offline diag",
+        requireAuth: false,
+        async run() {
+          return { data: { offline: true } };
+        },
+      });
+      const enableReports = () => {
+        serverTools = [
+          ...serverTools,
+          {
+            name: "reports.summary",
+            description: "Summary",
+            inputSchema: { type: "object", properties: {} },
+            policy: { mode: "read" as const },
+          },
+        ];
+      };
+      return { cat, localOffline, enableReports };
+    }
+
+    it("R10a: direct dispatch refreshes a cached miss for a new multi-segment tool", async () => {
+      const { cat, localOffline, enableReports } = createHybridCatalog();
+      const rt = createRuntime({
+        baseUrl: "https://gw-r10.example",
+        catalog: cat,
+        tools: [localOffline],
+        invoker: {
+          async invoke(tool) {
+            return { data: { invoked: tool.name } };
+          },
+        },
+      });
+      const directMcp = createHttpMcpHandler({
+        name: "r10-direct",
+        version: "1.0.0",
+        runtime: rt,
+        mode: "direct",
+      });
+      // Populate cache
+      await directMcp.fetch(
+        new Request("http://127.0.0.1/mcp", {
+          method: "POST",
+          headers: mcpHeaders(),
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        }),
+      );
+      enableReports();
+      const callNew = (await (
+        await directMcp.fetch(
+          new Request("http://127.0.0.1/mcp", {
+            method: "POST",
+            headers: mcpHeaders(),
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 2,
+              method: "tools/call",
+              params: { name: "reports_summary", arguments: {} },
+            }),
+          }),
+        )
+      ).json()) as {
+        result: { isError?: boolean; structuredContent?: { data?: { invoked?: string } } };
+      };
+      expect(callNew.result.isError).toBeFalsy();
+      expect(callNew.result.structuredContent?.data?.invoked).toBe("reports.summary");
+    });
+
+    it("R10b: an offline tool remains callable when the default resolver returns null", async () => {
+      const { cat, localOffline } = createHybridCatalog();
+      const offlineMcp = createHttpMcpHandler({
+        name: "r10-offline",
+        version: "1.0.0",
+        runtime: createRuntime({
+          catalog: cat,
+          tools: [localOffline],
+          auth: {
+            mode: "local",
+            required: true,
+            async resolve() {
+              return null;
+            },
+          },
+        }),
+        mode: "direct",
+      });
+      const callOffline = (await (
+        await offlineMcp.fetch(
+          new Request("http://127.0.0.1/mcp", {
+            method: "POST",
+            headers: mcpHeaders(),
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 3,
+              method: "tools/call",
+              params: { name: "local_diag", arguments: {} },
+            }),
+          }),
+        )
+      ).json()) as {
+        result: { isError?: boolean; structuredContent?: { data?: { offline?: boolean } } };
+      };
+      expect(callOffline.result.isError).toBeFalsy();
+      expect(callOffline.result.structuredContent?.data?.offline).toBe(true);
+    });
+
+    it("R10: cached direct mode switches to meta search when the catalog grows", async () => {
+      let adaptiveTools = [
+        {
+          name: "ops.one",
+          description: "One",
+          inputSchema: { type: "object", properties: {} },
+          policy: { mode: "read" as const },
+        },
+        {
+          name: "ops.two",
+          description: "Two",
+          inputSchema: { type: "object", properties: {} },
+          policy: { mode: "read" as const },
+        },
+      ];
+      const growthCat = createHttpCatalog({
+        baseUrl: "https://gw-growth.example",
+        ttlMs: 60_000,
+        fetch: async () =>
+          Response.json({ version: `g${adaptiveTools.length}`, tools: adaptiveTools }),
+      });
+      const growthMcp = createHttpMcpHandler({
+        name: "r10-growth",
+        version: "1.0.0",
+        runtime: createRuntime({ baseUrl: "https://gw-growth.example", catalog: growthCat }),
+        mode: "adaptive",
+        adaptiveThreshold: 2,
+      });
+      await growthMcp.fetch(
+        new Request("http://127.0.0.1/mcp", {
+          method: "POST",
+          headers: mcpHeaders(),
+          body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/list", params: {} }),
+        }),
+      );
+      adaptiveTools = [
+        ...adaptiveTools,
+        {
+          name: "ops.three",
+          description: "Three",
+          inputSchema: { type: "object", properties: {} },
+          policy: { mode: "read" as const },
+        },
+      ];
+      const metaAfterGrowth = (await (
+        await growthMcp.fetch(
+          new Request("http://127.0.0.1/mcp", {
+            method: "POST",
+            headers: mcpHeaders(),
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 11,
+              method: "tools/call",
+              params: { name: META_TOOL_SEARCH, arguments: { query: "three" } },
+            }),
+          }),
+        )
+      ).json()) as {
+        result: {
+          isError?: boolean;
+          structuredContent?: { tool?: string; data?: Array<{ name: string }> };
+        };
+      };
+      expect(metaAfterGrowth.result.isError).toBeFalsy();
+      expect(metaAfterGrowth.result.structuredContent?.tool).toBe(META_TOOL_SEARCH);
+      expect(metaAfterGrowth.result.structuredContent?.data?.map((t) => t.name)).toEqual([
+        "ops.three",
+      ]);
+    });
+
+    it("R10c: concurrent scopes in one session route the same name independently", async () => {
+      // Concurrent stateful multi-scope adaptive isolation (same session, different Bearer scopes):
+      // Scope "big" (> threshold 1) routes `search_tools` to meta-search while concurrent
+      // Scope "small" (<= threshold 1, owning business tool `search.tools`) routes `search_tools` directly!
+      const multiScopeCat: CatalogProvider = {
+        async list(auth) {
+          if (auth?.scopes?.includes("big")) {
+            return {
+              version: "big",
+              fetchedAt: Date.now(),
+              tools: [
+                {
+                  name: "ops.a",
+                  description: "A",
+                  inputSchema: { type: "object", properties: {} },
+                  policy: { mode: "read" },
+                  source: "remote",
+                },
+                {
+                  name: "ops.b",
+                  description: "B",
+                  inputSchema: { type: "object", properties: {} },
+                  policy: { mode: "read" },
+                  source: "remote",
+                },
+              ],
+            };
+          }
+          return {
+            version: "small",
+            fetchedAt: Date.now(),
+            tools: [
+              {
+                name: "search.tools",
+                description: "Hardware search",
+                inputSchema: { type: "object", properties: { query: { type: "string" } } },
+                policy: { mode: "read" },
+                source: "remote",
+              },
+            ],
+          };
+        },
+        async get(n, auth) {
+          return (await this.list(auth)).tools.find((t) => t.name === n) ?? null;
+        },
+        async search(_q, auth) {
+          return (await this.list(auth)).tools;
+        },
+      };
+      const multiScopeMcp = createHttpMcpHandler({
+        name: "r10-multiscope",
+        version: "1.0.0",
+        runtime: createRuntime({
+          catalog: multiScopeCat,
+          invoker: {
+            async invoke(tool, input) {
+              return { data: { directBizTool: tool.name, input } };
+            },
+          },
+        }),
+        stateful: true,
+        enableJsonResponse: true,
+        mode: "adaptive",
+        adaptiveThreshold: 1,
+        oauth: {
+          resource: "https://mcp.local/mcp",
+          authorizationServers: ["https://auth.local"],
+          async verifyBearer(token) {
+            return { subject: "alice", token, scopes: [token === "tok_big" ? "big" : "small"] };
+          },
+        },
+      });
+      try {
+        const init = await multiScopeMcp.fetch(
+          new Request("http://127.0.0.1/mcp", {
+            method: "POST",
+            headers: mcpHeaders("tok_big"),
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: {
+                protocolVersion: "2025-03-26",
+                capabilities: {},
+                clientInfo: { name: "c", version: "1" },
+              },
+            }),
+          }),
+        );
+        const sid = init.headers.get("mcp-session-id")!;
+        // First list with `tok_big` (meta mode), then concurrently invoke `search_tools` with both scopes
+        await multiScopeMcp.fetch(
+          new Request("http://127.0.0.1/mcp", {
+            method: "POST",
+            headers: mcpHeaders("tok_big", sid),
+            body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+          }),
+        );
+        const [bigRes, smallRes] = await Promise.all([
+          multiScopeMcp
+            .fetch(
+              new Request("http://127.0.0.1/mcp", {
+                method: "POST",
+                headers: mcpHeaders("tok_big", sid),
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 3,
+                  method: "tools/call",
+                  params: { name: "search_tools", arguments: { query: "ops" } },
+                }),
+              }),
+            )
+            .then((r) => r.json()),
+          multiScopeMcp
+            .fetch(
+              new Request("http://127.0.0.1/mcp", {
+                method: "POST",
+                headers: mcpHeaders("tok_small", sid),
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 4,
+                  method: "tools/call",
+                  params: { name: "search_tools", arguments: { query: "wrench" } },
+                }),
+              }),
+            )
+            .then((r) => r.json()),
+        ]);
+        expect(
+          (bigRes as { result: { structuredContent: { tool: string } } }).result.structuredContent
+            .tool,
+        ).toBe(META_TOOL_SEARCH);
+        expect(
+          (
+            smallRes as {
+              result: { structuredContent: { data: { directBizTool: string } } };
+            }
+          ).result.structuredContent.data.directBizTool,
+        ).toBe("search.tools");
+      } finally {
+        await multiScopeMcp.close();
+      }
+    });
   });
 });

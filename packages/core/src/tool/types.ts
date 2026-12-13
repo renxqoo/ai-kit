@@ -46,7 +46,7 @@ export interface RemoteHttpBinding {
   method: HttpMethod;
   /** Relative path template starting with `/`, supporting `{param}` substitution, e.g. `/orders/{id}`. */
   path: string;
-  /** Where non-path input fields go. Defaults to `query` for GET/DELETE and `body` otherwise. */
+  /** GET only supports query. DELETE defaults to query and other methods default to body. */
   payload?: "query" | "body";
 }
 

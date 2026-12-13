@@ -1,3 +1,4 @@
+import type { AiKitError } from "../errors/index.js";
 import type { AuthIdentity, ToolDescriptor } from "../tool/types.js";
 
 export interface CatalogSnapshot {
@@ -5,6 +6,10 @@ export interface CatalogSnapshot {
   readonly etag?: string;
   readonly fetchedAt: number;
   readonly tools: readonly ToolDescriptor[];
+  /** True for a cache hit or stale fallback, false for a fresh or revalidated snapshot. */
+  readonly fromCache?: boolean;
+  /** This read already tried the gateway. A stale snapshot cannot establish absence. */
+  readonly offlineError?: AiKitError;
 }
 
 export interface CatalogQueryOptions {
@@ -30,6 +35,7 @@ export interface CatalogProvider {
    * Invalidate cached catalog entries:
    * - Omit `auth` to broadcast-invalidate all cached accounts.
    * - Pass `{ subject, token: "" }` (without `scopes`) to invalidate all scope variants for that subject.
+   * - Supply nonempty scopes to invalidate one scope set, or null for the public catalog.
    */
   invalidate?(auth?: AuthIdentity | null): Promise<void>;
 }

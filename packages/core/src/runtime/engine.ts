@@ -1,18 +1,25 @@
 import { randomUUID } from "node:crypto";
 import type { AuthResolver } from "../auth/types.js";
+import { selectFromCatalog } from "../catalog/lookup.js";
 import type { CatalogProvider, CatalogSnapshot } from "../catalog/types.js";
 import {
   ApiError,
   AuthenticationError,
   ConfirmationRequiredError,
   InternalError,
+  NetworkError,
   PolicyError,
   toAiKitError,
   ValidationError,
 } from "../errors/index.js";
 import { createHttpClient, joinUrl } from "../http/client.js";
 import type { ToolHttpClient, ToolHttpRequest } from "../http/types.js";
-import { assertSafeIdempotencyHeader, isStructuredData } from "../tool/define.js";
+import { makeCancelledError } from "../store/concurrency.js";
+import {
+  assertSafeHeaderValue,
+  assertSafeIdempotencyHeader,
+  isStructuredData,
+} from "../tool/contract.js";
 import { redactSensitive } from "../tool/redact.js";
 import { filterToolsByQuery } from "../tool/search.js";
 import { validateToolInput } from "../tool/validate.js";
@@ -63,15 +70,18 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
     optional = false,
   ): Promise<AuthIdentity | null> {
     if (!resolver || resolver.mode === "none") return null;
-    const identity = await resolver.resolve({ signal });
-    if (!identity && !optional && resolver.required !== false) {
-      throw new AuthenticationError({
-        subtype: "unauthenticated",
-        message: "Not authenticated",
-        hint: "Log in with OAuth 2.1 credentials and retry",
-      });
+    try {
+      const identity = await resolver.resolve({ signal });
+      if (identity || optional || resolver.required === false) return identity;
+    } catch (error) {
+      if (optional && !signal?.aborted && isOfflineFallbackError(error)) return null;
+      throw error;
     }
-    return identity;
+    throw new AuthenticationError({
+      subtype: "unauthenticated",
+      message: "Not authenticated",
+      hint: "Log in with OAuth 2.1 credentials and retry",
+    });
   }
 
   /** Execute any catalog or tool action with single-attempt 401 token refresh when supported. */
@@ -81,42 +91,82 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
     signal: AbortSignal | undefined,
     operation: (identity: AuthIdentity | null) => Promise<T>,
   ): Promise<{ value: T; auth: AuthIdentity | null }> {
-    let current = initialIdentity;
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      try {
-        const value = await operation(current);
-        return { value, auth: current };
-      } catch (error) {
-        if (attempt === 1 && error instanceof AuthenticationError && current && resolver?.refresh) {
-          const refreshed = await resolver.refresh(current, { signal });
-          if (refreshed) {
-            current = refreshed;
-            continue;
-          }
-          throw new AuthenticationError({
-            subtype: "token_expired",
-            code: 401,
-            message: "Session expired and token refresh failed",
-            hint: "Please log in again",
-            cause: error,
-          });
-        }
+    async function attempt(auth: AuthIdentity | null) {
+      if (signal?.aborted) throw makeCancelledError("Operation cancelled", signal.reason);
+      return { value: await operation(auth), auth };
+    }
+    try {
+      return await attempt(initialIdentity);
+    } catch (error) {
+      if (
+        !(error instanceof AuthenticationError) ||
+        error.code !== 401 ||
+        !initialIdentity ||
+        !resolver?.refresh
+      ) {
         throw error;
       }
+      if (signal?.aborted) throw makeCancelledError("Operation cancelled", signal.reason);
+      const refreshed = await resolver.refresh(initialIdentity, { signal });
+      if (!refreshed) {
+        throw new AuthenticationError({
+          subtype: "token_expired",
+          code: 401,
+          message: "Session expired and token refresh failed",
+          hint: "Please log in again",
+          cause: error,
+        });
+      }
+      // Errors from this attempt propagate directly. There is no second refresh.
+      return attempt(refreshed);
     }
-    throw new InternalError({ subtype: "unreachable", message: "Unreachable retry state" });
   }
 
   async function listTools(
     authOverride?: AuthResolver,
-    opts?: { refresh?: boolean; signal?: AbortSignal },
+    opts?: { refresh?: boolean; signal?: AbortSignal; allowOffline?: boolean },
   ) {
     const resolver = authOverride ?? defaultAuth;
-    const initial = await resolveIdentity(resolver, opts?.signal);
-    const { value: snapshot } = await withAuthRefresh(resolver, initial, opts?.signal, (id) =>
-      catalog.list(id, opts),
-    );
-    return { version: snapshot.version, tools: snapshot.tools };
+    if (opts?.signal?.aborted) {
+      throw makeCancelledError("Tool listing cancelled", opts.signal.reason);
+    }
+    try {
+      const initial = await resolveIdentity(resolver, opts?.signal);
+      const { value: snapshot } = await withAuthRefresh(resolver, initial, opts?.signal, (id) =>
+        catalog.list(id, opts),
+      );
+      return {
+        version: snapshot.version,
+        tools: snapshot.tools,
+        ...(snapshot.fromCache !== undefined ? { fromCache: snapshot.fromCache } : {}),
+        ...(snapshot.offlineError ? { offlineError: snapshot.offlineError } : {}),
+      };
+    } catch (error) {
+      if (
+        !opts?.allowOffline ||
+        opts.refresh ||
+        !localOfflineDescriptors.length ||
+        !isOfflineFallbackError(error)
+      ) {
+        throw error;
+      }
+      return {
+        version: "local",
+        tools: localOfflineDescriptors,
+        fromCache: false,
+        offlineError: error,
+      };
+    }
+  }
+
+  const localOfflineDescriptors: readonly ToolDescriptor[] = Object.freeze(
+    [...localMap.values()]
+      .filter((t) => t.descriptor.requireAuth === false)
+      .map((t) => t.descriptor),
+  );
+
+  function listLocalOfflineTools(): readonly ToolDescriptor[] {
+    return localOfflineDescriptors;
   }
 
   async function describeTool(
@@ -124,17 +174,39 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
     authOverride?: AuthResolver,
     opts?: { refresh?: boolean; signal?: AbortSignal },
   ) {
-    // Local tools explicitly marked `requireAuth: false` stay inspectable offline/unauthenticated.
-    const local = localMap.get(name);
-    if (local && local.descriptor.requireAuth === false && !opts?.refresh) {
-      return local.descriptor;
+    if (opts?.signal?.aborted) {
+      throw makeCancelledError("Tool lookup cancelled", opts.signal.reason);
     }
+    const local = localMap.get(name);
+    if (!options.catalog) {
+      if (local && local.descriptor.requireAuth === false) {
+        return local.descriptor;
+      }
+      const resolver = authOverride ?? defaultAuth;
+      await resolveIdentity(resolver, opts?.signal);
+      return local?.descriptor ?? null;
+    }
+
     const resolver = authOverride ?? defaultAuth;
-    const initial = await resolveIdentity(resolver, opts?.signal);
-    const { value } = await withAuthRefresh(resolver, initial, opts?.signal, (id) =>
-      catalog.get(name, id, opts),
-    );
-    return value;
+    try {
+      const initial = await resolveIdentity(resolver, opts?.signal);
+      const { value } = await withAuthRefresh(resolver, initial, opts?.signal, (id) =>
+        catalog.get(name, id, opts),
+      );
+      return value;
+    } catch (error) {
+      // Preserve remote > local precedence when online, while keeping `requireAuth: false`
+      // local tools inspectable when unauthenticated or when the remote gateway is unreachable.
+      if (
+        local &&
+        local.descriptor.requireAuth === false &&
+        !opts?.refresh &&
+        isOfflineFallbackError(error)
+      ) {
+        return local.descriptor;
+      }
+      throw error;
+    }
   }
 
   async function searchTools(
@@ -150,44 +222,65 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
     request: InvokeRequest,
   ): Promise<InvokeResult<T>> {
     const channel = request.channel ?? "sdk";
-    const dryRun = Boolean(request.dryRun);
+    const dryRun = request.dryRun === true;
     const traceId = request.traceId ?? randomUUID();
     const resolver = request.auth ?? defaultAuth;
 
     let descriptor: ToolDescriptor | null = null;
     let authIdentity: AuthIdentity | null = null;
-    let redactedInput: unknown = request.input ?? {};
+    const input = request.input === undefined ? {} : request.input;
+    let redactedInput: unknown = input;
     let catalogVersion: string | undefined = request.catalogVersion;
 
     try {
+      if (request.signal?.aborted) {
+        throw makeCancelledError("Tool invocation cancelled", request.signal.reason);
+      }
+      // JavaScript SDK callers do not pass through the CLI or MCP type checks.
+      for (const field of ["confirmed", "dryRun", "idempotencyKey"] as const) {
+        const type = field === "idempotencyKey" ? "string" : "boolean";
+        if (request[field] !== undefined && typeof request[field] !== type) {
+          throw new ValidationError({
+            subtype: "invalid_argument",
+            message: `${field} must be a ${type}`,
+            details: { param: field },
+          });
+        }
+      }
+
       const localMatch = localMap.get(request.tool);
-      const localOnlyNoAuth = Boolean(localMatch && localMatch.descriptor.requireAuth === false);
-
-      if (localOnlyNoAuth && localMatch) {
-        // Offline-friendly local tools work even when unauthenticated or when remote gateway is unreachable.
-        authIdentity = await resolveIdentity(resolver, request.signal, true).catch(() => null);
-        descriptor = localMatch.descriptor;
-        catalogVersion ??= "local";
+      const provided = request.descriptor?.name === request.tool ? request.descriptor : undefined;
+      if (provided || !options.catalog) {
+        const selected = provided ?? localMatch?.descriptor;
+        const offline = selected?.source === "local" && selected.requireAuth === false;
+        authIdentity =
+          offline && request.offlineError instanceof AuthenticationError
+            ? null
+            : await resolveIdentity(resolver, request.signal, offline);
+        descriptor = selected ?? null;
+        if (selected?.source === "local") catalogVersion ??= "local";
       } else {
-        authIdentity = await resolveIdentity(resolver, request.signal, false);
-
-        if (request.descriptor && request.descriptor.name === request.tool) {
-          descriptor = request.descriptor;
-        } else {
-          const firstLookup = await withAuthRefresh(resolver, authIdentity, request.signal, (id) =>
-            catalog.list(id, { signal: request.signal }),
+        try {
+          authIdentity = await resolveIdentity(resolver, request.signal);
+          const { listed, match } = await selectFromCatalog(
+            async (refresh) => {
+              const result = await withAuthRefresh(resolver, authIdentity, request.signal, (id) =>
+                catalog.list(id, { refresh, signal: request.signal }),
+              );
+              authIdentity = result.auth;
+              return result.value;
+            },
+            (tools) => tools.find((t) => t.name === request.tool),
           );
-          authIdentity = firstLookup.auth;
-          catalogVersion = firstLookup.value.version;
-          descriptor = firstLookup.value.tools.find((t) => t.name === request.tool) ?? null;
-
-          if (!descriptor && options.catalog) {
-            const refreshed = await withAuthRefresh(resolver, authIdentity, request.signal, (id) =>
-              catalog.list(id, { refresh: true, signal: request.signal }),
-            );
-            authIdentity = refreshed.auth;
-            catalogVersion = refreshed.value.version;
-            descriptor = refreshed.value.tools.find((t) => t.name === request.tool) ?? null;
+          catalogVersion = listed.version;
+          descriptor = match;
+        } catch (error) {
+          if (localMatch?.descriptor.requireAuth === false && isOfflineFallbackError(error)) {
+            if (error instanceof AuthenticationError) authIdentity = null;
+            descriptor = localMatch.descriptor;
+            catalogVersion ??= "local";
+          } else {
+            throw error;
           }
         }
       }
@@ -205,15 +298,11 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
         descriptor.policy.mode === "write" ? descriptor.policy.sensitiveFields : undefined;
       // Redact IMMEDIATELY before validation so `plugin.onError` NEVER observes raw secrets.
       if (sensitiveFields?.length) {
-        redactedInput = redactSensitive(request.input ?? {}, sensitiveFields);
+        redactedInput = redactSensitive(input, sensitiveFields);
       }
 
       const localTool = descriptor.source === "local" ? localMap.get(descriptor.name) : undefined;
-      const validated = await validateToolInput(
-        descriptor.inputSchema,
-        request.input ?? {},
-        localTool?.schema,
-      );
+      const validated = await validateToolInput(descriptor.inputSchema, input, localTool?.schema);
 
       redactedInput = sensitiveFields?.length
         ? redactSensitive(validated, sensitiveFields)
@@ -221,7 +310,7 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
 
       enforceWritePolicy(descriptor, {
         dryRun,
-        confirmed: Boolean(request.confirmed),
+        confirmed: request.confirmed === true,
         idempotencyKey: request.idempotencyKey,
       });
 
@@ -245,6 +334,7 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
         authIdentity,
         request.signal,
         async (currentAuth) => {
+          authIdentity = currentAuth;
           const eventForAttempt = makeHookEvent(currentAuth);
           const http = createAttemptHttpClient({
             baseUrl: options.baseUrl,
@@ -306,7 +396,6 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
         },
       );
 
-      authIdentity = executed.auth;
       let output = executed.value;
       const finalEvent = makeHookEvent(authIdentity);
 
@@ -372,7 +461,17 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
     listTools,
     describeTool,
     searchTools,
+    listLocalOfflineTools,
   };
+}
+
+function isOfflineFallbackError(
+  error: unknown,
+): error is AuthenticationError | NetworkError | ApiError {
+  if (error instanceof AuthenticationError) return true;
+  if (error instanceof NetworkError)
+    return error.subtype !== "cancelled" && error.retryable !== false;
+  return error instanceof ApiError && error.retryable === true && (error.code ?? 0) >= 500;
 }
 
 function enforceWritePolicy(
@@ -399,6 +498,9 @@ function enforceWritePolicy(
       message: `Tool "${tool.name}" requires an idempotencyKey for safe retries`,
       details: { param: "idempotencyKey" },
     });
+  }
+  if (state.idempotencyKey !== undefined && !state.dryRun) {
+    assertSafeHeaderValue(state.idempotencyKey, "idempotencyKey");
   }
 }
 
@@ -447,12 +549,21 @@ function createAttemptHttpClient(params: AttemptHttpParams): ToolHttpClient {
 
       if (
         params.idempotencyKey &&
+        !params.hookEvent.dryRun &&
         params.descriptor.policy.mode === "write" &&
         current.method !== "GET"
       ) {
         const headerName = params.descriptor.policy.idempotencyHeader ?? "idempotency-key";
         assertSafeIdempotencyHeader(headerName);
-        current.headers = { ...current.headers, [headerName]: params.idempotencyKey };
+        const trimmedKey = params.idempotencyKey.trim();
+        assertSafeHeaderValue(trimmedKey, "idempotencyKey");
+        const lowerHeader = headerName.toLowerCase();
+        const alreadySet = Object.keys(current.headers ?? {}).some(
+          (k) => k.toLowerCase() === lowerHeader,
+        );
+        if (!alreadySet) {
+          current.headers = { ...current.headers, [headerName]: trimmedKey };
+        }
       }
 
       for (const plugin of params.plugins) {
@@ -514,6 +625,7 @@ function buildCatalog(
     const staticSnapshot: CatalogSnapshot = Object.freeze({
       version: "local",
       fetchedAt: Date.now(),
+      fromCache: false,
       tools: Object.freeze(localDescriptors),
     });
     return {
@@ -536,17 +648,15 @@ function buildCatalog(
       const merged = new Map<string, ToolDescriptor>();
       for (const tool of localDescriptors) merged.set(tool.name, tool);
       for (const tool of remote.tools) merged.set(tool.name, tool);
-      return {
-        version: remote.version,
-        etag: remote.etag,
-        fetchedAt: remote.fetchedAt,
-        tools: [...merged.values()],
-      };
+      return { ...remote, tools: [...merged.values()] };
     },
     async get(name, auth, opts) {
-      const remoteTool = await remoteCatalog.get(name, auth, opts);
-      if (remoteTool) return remoteTool;
-      return localMap.get(name)?.descriptor ?? null;
+      const local = localMap.get(name);
+      if (!local) return remoteCatalog.get(name, auth, opts);
+      // A local match is a hit in a hybrid listing. Check for a remote override
+      // without treating a remote-only miss as a reason to force another fetch.
+      const remote = await remoteCatalog.list(auth, opts);
+      return remote.tools.find((tool) => tool.name === name) ?? local.descriptor;
     },
     async search(query, auth, opts) {
       const snapshot = await this.list(auth, opts);

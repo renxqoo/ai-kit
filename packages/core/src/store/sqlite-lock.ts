@@ -2,7 +2,8 @@ import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { InternalError, NetworkError } from "../errors/index.js";
+import { InternalError } from "../errors/index.js";
+import { createKeyedMutex, makeCancelledError, sleepAbortable } from "./concurrency.js";
 
 export interface SqliteLockOptions {
   timeoutMs?: number;
@@ -10,28 +11,11 @@ export interface SqliteLockOptions {
   signal?: AbortSignal;
 }
 
-const intraProcessQueues = new Map<string, Promise<unknown>>();
-
-async function withIntraProcessMutex<T>(lockId: string, fn: () => Promise<T>): Promise<T> {
-  const prev = intraProcessQueues.get(lockId) ?? Promise.resolve();
-  let release!: () => void;
-  const next = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const chained = prev.then(() => next);
-  intraProcessQueues.set(lockId, chained);
-  await prev;
-  try {
-    return await fn();
-  } finally {
-    release();
-    if (intraProcessQueues.get(lockId) === chained) intraProcessQueues.delete(lockId);
-  }
-}
+const intraProcessMutex = createKeyedMutex();
 
 /**
- * Cross-process exclusive lock backed by Bun's built-in `bun:sqlite` plus an intra-process mutex.
- * The OS automatically releases the lock if the owning process exits or is killed.
+ * Cross-process exclusive lock backed by Bun's built-in `bun:sqlite` plus an abort/deadline-aware
+ * intra-process mutex. The OS automatically releases the lock if the owning process exits or is killed.
  */
 export async function withSqliteLock<T>(
   dir: string,
@@ -39,87 +23,94 @@ export async function withSqliteLock<T>(
   operation: () => Promise<T> | T,
   options: SqliteLockOptions = {},
 ): Promise<T> {
-  const timeoutMs = options.timeoutMs ?? 35_000;
-  const pollIntervalMs = options.pollIntervalMs ?? 20;
+  const timeoutMs =
+    typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs)
+      ? Math.max(0, options.timeoutMs)
+      : 35_000;
+  const pollIntervalMs =
+    typeof options.pollIntervalMs === "number" && Number.isFinite(options.pollIntervalMs)
+      ? Math.max(1, options.pollIntervalMs)
+      : 20;
   const signal = options.signal;
 
   if (signal?.aborted) {
-    throw new NetworkError({
-      subtype: "cancelled",
-      message: "Lock acquisition cancelled",
-      retryable: false,
-      cause: signal.reason,
-    });
+    throw makeCancelledError("Lock acquisition cancelled", signal.reason);
   }
+
+  const deadline = performance.now() + timeoutMs;
+  const makeTimeoutError = () =>
+    new InternalError({
+      subtype: "lock_timeout",
+      retryable: true,
+      message: `Could not acquire local lock "${key}" within ${timeoutMs}ms`,
+    });
 
   const digest = createHash("sha256").update(key).digest("hex").slice(0, 32);
   const lockPath = join(dir, `.lock-${digest}.sqlite`);
 
-  return withIntraProcessMutex(lockPath, async () => {
-    if (signal?.aborted) {
-      throw new NetworkError({
-        subtype: "cancelled",
-        message: "Lock acquisition cancelled",
-        retryable: false,
-        cause: signal.reason,
-      });
-    }
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    try {
-      chmodSync(dir, 0o700);
-    } catch {
-      // Non-POSIX filesystems ignore chmod.
-    }
-
-    const db = new Database(lockPath, { create: true });
-    let acquired = false;
-
-    try {
+  return intraProcessMutex.run(
+    lockPath,
+    async () => {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
       try {
-        chmodSync(lockPath, 0o600);
+        chmodSync(dir, 0o700);
       } catch {
-        // Non-POSIX ignore.
+        // Non-POSIX filesystems ignore chmod.
       }
-      db.run("PRAGMA busy_timeout = 0");
 
-      const deadline = performance.now() + timeoutMs;
-      while (true) {
-        if (signal?.aborted) {
-          throw new NetworkError({
-            subtype: "cancelled",
-            message: "Lock acquisition cancelled",
-            retryable: false,
-            cause: signal.reason,
-          });
-        }
-        if (tryBeginImmediate(db)) break;
-        const remaining = deadline - performance.now();
-        if (remaining <= 0) {
-          throw new InternalError({
-            subtype: "lock_timeout",
-            retryable: true,
-            message: `Could not acquire local lock "${key}" within ${timeoutMs}ms`,
-          });
-        }
-        await sleepAbortable(Math.min(pollIntervalMs, remaining), signal);
-      }
-      acquired = true;
-      return await operation();
-    } finally {
-      if (acquired) {
+      const db = new Database(lockPath, { create: true });
+      let acquired = false;
+
+      try {
         try {
-          db.run("ROLLBACK");
+          chmodSync(lockPath, 0o600);
         } catch {
-          // Ignore if already rolled back.
+          // Non-POSIX ignore.
+        }
+        db.run("PRAGMA busy_timeout = 0");
+
+        while (true) {
+          if (signal?.aborted) {
+            throw makeCancelledError("Lock acquisition cancelled", signal.reason);
+          }
+          // A delayed poll can resume after the deadline even if SQLite is now idle.
+          // A zero timeout still gets exactly one immediate try.
+          if (timeoutMs > 0 && performance.now() >= deadline) throw makeTimeoutError();
+          if (tryBeginImmediate(db)) break;
+          const remaining = deadline - performance.now();
+          if (remaining <= 0) {
+            throw makeTimeoutError();
+          }
+          await sleepAbortable(
+            Math.min(pollIntervalMs, remaining),
+            signal,
+            "Lock acquisition cancelled",
+          );
+        }
+        acquired = true;
+        return await operation();
+      } finally {
+        if (acquired) {
+          try {
+            db.run("ROLLBACK");
+          } catch {
+            // Ignore if already rolled back.
+          }
+        }
+        try {
+          db.close();
+        } catch {
+          // Ignore close errors.
         }
       }
-      try {
-        db.close();
-      } catch {
-        // Ignore close errors.
-      }
-    }
-  });
+    },
+    {
+      signal,
+      deadlineMs: deadline,
+      cancelMessage: "Lock acquisition cancelled",
+      onTimeout: makeTimeoutError,
+    },
+  );
 }
 
 function tryBeginImmediate(db: Database): boolean {
@@ -138,20 +129,4 @@ function tryBeginImmediate(db: Database): boolean {
     }
     throw error;
   }
-}
-
-function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
-  if (!signal) return Bun.sleep(ms);
-  return new Promise((resolve) => {
-    if (signal.aborted) return resolve();
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
 }

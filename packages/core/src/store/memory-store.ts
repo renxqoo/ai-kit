@@ -1,30 +1,15 @@
-import { InternalError } from "../errors/index.js";
+import { createKeyedMutex } from "./concurrency.js";
+import { runTransaction } from "./transaction.js";
 import type { StoreTransaction, TransactionalStore } from "./types.js";
 
-/** In-memory transactional store with per-key async mutex (tests & stateless runtimes). */
+/** In-memory transactional store with abort-aware per-key async mutex (tests & stateless runtimes). */
 export function createMemoryStore(initial?: Record<string, unknown>): TransactionalStore {
   const data = new Map<string, unknown>();
   for (const [k, v] of Object.entries(initial ?? {})) {
     data.set(k, structuredClone(v));
   }
 
-  const queues = new Map<string, Promise<unknown>>();
-  const withMutex = async <T>(key: string, fn: () => Promise<T>): Promise<T> => {
-    const prev = queues.get(key) ?? Promise.resolve();
-    let release!: () => void;
-    const next = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const chained = prev.then(() => next);
-    queues.set(key, chained);
-    await prev;
-    try {
-      return await fn();
-    } finally {
-      release();
-      if (queues.get(key) === chained) queues.delete(key);
-    }
-  };
+  const mutex = createKeyedMutex();
 
   const store: TransactionalStore = {
     async get<T>(key: string) {
@@ -43,52 +28,21 @@ export function createMemoryStore(initial?: Record<string, unknown>): Transactio
     async transact<TResult, TDoc = Record<string, unknown>>(
       key: string,
       operation: (tx: StoreTransaction<TDoc>) => Promise<TResult> | TResult,
+      txOpts?: { signal?: AbortSignal },
     ): Promise<TResult> {
-      return withMutex(key, async () => {
-        let current: TDoc | null | undefined;
-        let dirty = false;
-        let active = true;
-
-        const assertActive = () => {
-          if (!active) {
-            throw new InternalError({
-              subtype: "transaction_closed",
-              message: "Store transaction is already closed",
-            });
-          }
-        };
-
-        try {
-          const result = await operation({
-            read() {
-              assertActive();
-              if (current === undefined) {
-                const raw = data.get(key);
-                current = raw === undefined ? null : (structuredClone(raw) as TDoc);
-              }
-              return current === null ? null : structuredClone(current);
+      return mutex.run(
+        key,
+        () =>
+          runTransaction(
+            operation,
+            () => (data.get(key) as TDoc | undefined) ?? null,
+            (value) => {
+              if (value === null) data.delete(key);
+              else data.set(key, value);
             },
-            write(value) {
-              assertActive();
-              current = structuredClone(value);
-              dirty = true;
-            },
-            clear() {
-              assertActive();
-              current = null;
-              dirty = true;
-            },
-          });
-
-          if (dirty) {
-            if (current === null || current === undefined) data.delete(key);
-            else data.set(key, structuredClone(current));
-          }
-          return result;
-        } finally {
-          active = false;
-        }
-      });
+          ),
+        { signal: txOpts?.signal, cancelMessage: "Store transaction cancelled" },
+      );
     },
   };
 

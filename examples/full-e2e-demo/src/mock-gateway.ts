@@ -159,6 +159,11 @@ function buildAllToolDescriptors(): Record<string, ToolDescriptor> {
         properties: {
           status: { type: "string", enum: ["paid", "pending", "refunded"] },
           limit: { type: "integer", minimum: 1, maximum: 50 },
+          nextToken: {
+            type: "string",
+            minLength: 1,
+            description: "上一页的 meta.pagination.nextToken",
+          },
         },
         additionalProperties: false,
       },
@@ -435,13 +440,34 @@ export async function startMockGateway(
     if (toolName === "orders.list") {
       const status = typeof input.status === "string" ? input.status : undefined;
       const limit = typeof input.limit === "number" ? input.limit : 50;
-      const filtered = (status ? orders.filter((o) => o.status === status) : orders).slice(
-        0,
-        limit,
-      );
+      const filtered = status ? orders.filter((o) => o.status === status) : orders;
+      const start =
+        input.nextToken === undefined
+          ? 0
+          : filtered.findIndex((order) => order.id === input.nextToken) + 1;
+      if (
+        (input.nextToken !== undefined && !start) ||
+        !Number.isInteger(limit) ||
+        limit < 1 ||
+        limit > 50
+      ) {
+        return Response.json(
+          { subtype: "invalid_page", message: "Invalid order cursor or page size" },
+          { status: 400 },
+        );
+      }
+      const page = filtered.slice(start, start + limit);
+      const complete = start + page.length === filtered.length;
       return Response.json({
-        data: filtered,
-        meta: { count: filtered.length, pagination: { complete: true } },
+        data: page,
+        meta: {
+          count: page.length,
+          pagination: {
+            total: filtered.length,
+            complete,
+            ...(!complete ? { nextToken: page.at(-1)!.id } : {}),
+          },
+        },
       });
     }
 
@@ -457,11 +483,29 @@ export async function startMockGateway(
           meta: { dryRun: true },
         });
       }
-      if (idempotencyKey && idempotencyResults.has(idempotencyKey)) {
-        return Response.json({
-          data: idempotencyResults.get(idempotencyKey)!,
-          meta: { idempotentReplay: true },
-        });
+      if (!idempotencyKey) {
+        return Response.json(
+          { subtype: "missing_idempotency_key", message: "Idempotency-Key is required" },
+          { status: 400 },
+        );
+      }
+      const key = JSON.stringify([subject, idempotencyKey]);
+      const previous = idempotencyResults.get(key);
+      if (previous) {
+        if (
+          previous.customer !== customer ||
+          previous.item !== item ||
+          previous.amount !== amount
+        ) {
+          return Response.json(
+            {
+              subtype: "idempotency_conflict",
+              message: "This idempotency key belongs to a different order",
+            },
+            { status: 409 },
+          );
+        }
+        return Response.json({ data: previous, meta: { idempotentReplay: true } });
       }
       const created: DemoOrder = {
         id: `ord-${1001 + orders.length}`,
@@ -471,7 +515,8 @@ export async function startMockGateway(
         status: "paid",
       };
       orders.push(created);
-      if (idempotencyKey) idempotencyResults.set(idempotencyKey, created);
+      // Later refunds mutate the order, never the response to the original request.
+      idempotencyResults.set(key, { ...created });
       return Response.json({ data: created });
     }
 

@@ -1,6 +1,10 @@
-/** Stateless Remote HTTP MCP auth helpers (zero local filesystem / loopback / sqlite imports). */
+/** Stateless Remote HTTP MCP auth helpers (zero local filesystem / loopback / sqlite / OAuth21Client imports). */
 export * from "./types.js";
-export { buildWwwAuthenticateHeader, createProtectedResourceMetadata } from "./client.js";
+export {
+  assertSafeOAuthUrl,
+  buildWwwAuthenticateHeader,
+  createProtectedResourceMetadata,
+} from "./metadata.js";
 export {
   createIntrospectionVerifier,
   createJwksBearerVerifier,
