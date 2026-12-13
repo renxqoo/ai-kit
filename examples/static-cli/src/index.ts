@@ -4,7 +4,7 @@
  * Compiles to a single standalone binary via:
  *   bun compile examples/static-cli/src/index.ts --outfile ./dist/static-cli
  */
-import { createCli, defineTool } from "@ai-kit/cli";
+import { createCli, defineTool } from "@myriosx/toolkit";
 import * as z from "zod";
 
 const greet = defineTool({

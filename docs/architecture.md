@@ -2,14 +2,16 @@
 
 `ai-kit` is a Bun-native, layered SDK that exposes a single tool contract across **CLI**, **Local stdio MCP**, and **Remote Streamable HTTP MCP**, with OAuth 2.1 authentication and account-scoped dynamic tool catalogs. See [invariants and regression evidence](invariants.md) for the assumptions, counterexamples and executable checks behind this design.
 
+The SDK ships as one npm package, `@myriosx/toolkit`. The root re-exports the core, CLI and MCP modules. Import `@myriosx/toolkit/cli` to defer MCP loading until the stdio command runs. Stateless servers import `@myriosx/toolkit/mcp` and narrow `@myriosx/toolkit/core/*` entries. Subpaths control the code loaded, while installation includes all three modules.
+
 ## Layering & Unidirectional Dependencies
 
 First-party runtime imports stay within a layer or flow downward (`L4 -> L3 -> L2 -> L1`). The build graph check rejects cycles.
 
 ```text
 L4 Adapters (I/O boundary)
-  ├── @ai-kit/cli   (argv/JSON input, stdout/stderr envelopes, exit codes, auth/tools/describe/mcp)
-  └── @ai-kit/mcp   (StdioServerTransport + WebStandardStreamableHTTPServerTransport, Direct/Adaptive/Meta-Tool, RFC 9728)
+  ├── @myriosx/toolkit/cli   (argv/JSON input, stdout/stderr envelopes, exit codes, auth/tools/describe/mcp)
+  └── @myriosx/toolkit/mcp   (StdioServerTransport + WebStandardStreamableHTTPServerTransport, Direct/Adaptive/Meta-Tool, RFC 9728)
 
 L3 Runtime & Domain Services (pure async, no process.stdout/exitCode/env globals)
   ├── runtime/      (ToolEngine: catalog & invoke 401 refresh, WritePolicy, same-origin Bearer guard, invocation hooks)
@@ -22,12 +24,12 @@ L2 Core Contracts & Transport
 
 L1 Infrastructure Primitives (zero business/protocol knowledge)
   ├── errors/       (8 typed error categories + CLI exit code mapping; zero outbound imports)
-  └── store/        (shared transaction logic, MemoryStore, LruCacheStore, isolated `@ai-kit/core/store-local` for FileStore + bun:sqlite)
+  └── store/        (shared transaction logic, MemoryStore, LruCacheStore, isolated `@myriosx/toolkit/core/store-local` for FileStore + bun:sqlite)
 ```
 
 ## Key Design Invariants
 
-1. **Remote build boundary.** First-party runtime imports in `@ai-kit/mcp` and `examples/remote-mcp-server` use stateless core subpaths. The remote example excludes local storage, `OAuth21Client` and the local `defineTool` schema compiler. The third-party MCP SDK itself uses Zod.
+1. **Remote build boundary.** First-party runtime imports in `@myriosx/toolkit/mcp` and `examples/remote-mcp-server` use stateless core subpaths. The remote example excludes local storage, `OAuth21Client` and the local `defineTool` schema compiler. The third-party MCP SDK itself uses Zod.
 2. **Race-free per-request auth**: CLI / Local MCP inject `LocalOAuthResolver` (singleflight 401 refresh with refcounted abort isolation); Remote HTTP MCP delivers per-request `AuthResolver` via `@modelcontextprotocol/sdk`'s `extra.authInfo` (zero shared mutable session auth slot).
 3. **Strict OAuth 2.1 security**: RFC 8414 §3.3 issuer verification, HTTPS/loopback URL enforcement, RFC 8707 mandatory `aud` check when `expectedResource` is configured, unique principal subject requirement (no shared fallback string), constant-time loopback `state` validation, and same-origin Bearer token forwarding.
 4. **Adaptive MCP tool exposure**: `mode: "adaptive"` (default) exposes direct tools when `<= 25` tools are active for the account (with `notifications/tools/list_changed`), and automatically switches to 3 O(1)-context meta-tools (`search_tools`, `describe_tool`, `invoke_tool`) when `> 25`.
@@ -35,7 +37,7 @@ L1 Infrastructure Primitives (zero business/protocol knowledge)
 
 ## Service boundary
 
-[Service adapters](operations.md) translate project-specific operations into ordinary local tools. `defineService` compiles an explicit list of JSON Schema operations at registration. Its dispatcher receives the original operation metadata, validated input and execution context. An adapter can call any client. Each public descriptor contains only tool fields. Neither CLI nor MCP routes on provider metadata. `defineTool` and `defineTask` share the same descriptor builder. The `@ai-kit/core/tool-contract` entry supports JSON Schema bindings without loading the Zod compiler.
+[Service adapters](operations.md) translate project-specific operations into ordinary local tools. `defineService` compiles an explicit list of JSON Schema operations at registration. Its dispatcher receives the original operation metadata, validated input and execution context. An adapter can call any client. Each public descriptor contains only tool fields. Neither CLI nor MCP routes on provider metadata. `defineTool` and `defineTask` share the same descriptor builder. The `@myriosx/toolkit/core/tool-contract` entry supports JSON Schema bindings without loading the Zod compiler.
 
 A provider with a changing tool list implements `CatalogProvider` and `RemoteInvoker`. Local and remote execution share the same context for trace, channel, progress and cancellation. The remote invoker additionally receives the catalog version. Service names, provider status conventions and business workflows belong in the project.
 

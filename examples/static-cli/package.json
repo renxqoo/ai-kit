@@ -1,9 +1,9 @@
 {
-  "name": "@ai-kit/example-static-cli",
+  "name": "toolkit-example-static-cli",
   "private": true,
   "type": "module",
   "dependencies": {
-    "@ai-kit/cli": "workspace:*",
+    "@myriosx/toolkit": "workspace:*",
     "zod": "^4.0.0"
   }
 }

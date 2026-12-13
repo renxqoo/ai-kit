@@ -1,6 +1,6 @@
-import { ApiError, PolicyError } from "@ai-kit/core/errors";
-import type { TransactionalStore } from "@ai-kit/core/store";
-import type { TaskSnapshot } from "@ai-kit/core/tool-contract";
+import { ApiError, PolicyError } from "@myriosx/toolkit/core/errors";
+import type { TransactionalStore } from "@myriosx/toolkit/core/store";
+import type { TaskSnapshot } from "@myriosx/toolkit/core/tool-contract";
 
 type Job = { started: number; extension: string; fail: boolean; cancelled?: boolean };
 const durationMs = 3500;

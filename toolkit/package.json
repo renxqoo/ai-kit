@@ -1,0 +1,31 @@
+{
+  "name": "@myriosx/toolkit",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Define tools once and run them through a typed runtime, CLI, or local and remote MCP servers.",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./core": "./src/core/index.ts",
+    "./core/errors": "./src/core/errors/index.ts",
+    "./core/store": "./src/core/store/index.ts",
+    "./core/store-local": "./src/core/store/local.ts",
+    "./core/http": "./src/core/http/index.ts",
+    "./core/tool": "./src/core/tool/index.ts",
+    "./core/tool-contract": "./src/core/tool/contract-entry.ts",
+    "./core/auth": "./src/core/auth/index.ts",
+    "./core/auth-bearer": "./src/core/auth/bearer-entry.ts",
+    "./core/catalog": "./src/core/catalog/index.ts",
+    "./core/runtime": "./src/core/runtime/index.ts",
+    "./cli": "./src/cli/index.ts",
+    "./mcp": "./src/mcp/index.ts"
+  },
+  "dependencies": {
+    "zod": "^4.0.0",
+    "@modelcontextprotocol/sdk": "^1.26.0",
+    "@types/node": "^22.0.0 || ^24.0.0 || ^26.0.0"
+  },
+  "devDependencies": {
+    "ajv": "^8.20.0"
+  }
+}

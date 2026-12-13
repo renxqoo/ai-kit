@@ -15,7 +15,7 @@ Choose the smallest integration for the service you have. Your project owns the 
 This example adapts a client whose method is called `Records/FindV2`. Replace `client` with your own implementation. It can call a library, RPC stub, message broker or web API. No gateway or HTTP requests are required by the binding.
 
 ```ts
-import { createCli, defineService } from "@ai-kit/cli";
+import { createCli, defineService } from "@myriosx/toolkit/cli";
 
 const client = {
   async call(method: string, input: Record<string, unknown>, signal?: AbortSignal) {
@@ -61,8 +61,8 @@ Save as `cli.ts`. Run `bun cli.ts records find 42` or `bun cli.ts mcp config`. T
 For a separate HTTP MCP process, put the exported tools in a module without `.run()`. Import them into both entries. Use the same runtime configuration and enforce authorization for the calling identity.
 
 ```ts
-import { createRuntime } from "@ai-kit/core/runtime";
-import { createHttpMcpHandler } from "@ai-kit/mcp";
+import { createRuntime } from "@myriosx/toolkit/core/runtime";
+import { createHttpMcpHandler } from "@myriosx/toolkit/mcp";
 import { records } from "./records.js";
 
 const runtime = createRuntime({ tools: records });
@@ -83,7 +83,7 @@ Pick the smallest contract for the operation. `defineTool` with `{ data }` keeps
 If your service reports business failures inside a successful HTTP response, validate the response and map it to `resolveOutcome`. Here the provider documents `accepted`, `reason` and `ticket`. These names belong to this example.
 
 ```ts
-import { defineTool, resolveOutcome } from "@ai-kit/core";
+import { defineTool, resolveOutcome } from "@myriosx/toolkit/core";
 import { z } from "zod";
 
 const responseSchema = z.discriminatedUnion("accepted", [
@@ -111,7 +111,7 @@ Use `resolveOutcome` when the caller expects a finished result. Only `succeeded`
 
 ## Offer asynchronous operations
 
-Use `defineTask` from `@ai-kit/cli` or `@ai-kit/core/tool` to bind project handlers. In this example `provider` is your own adapter. Convert vendor states and percent units in that adapter. Authorize each ID for the current tenant and caller, even if the original submission was authorized.
+Use `defineTask` from `@myriosx/toolkit/cli` or `@myriosx/toolkit/core/tool` to bind project handlers. In this example `provider` is your own adapter. Convert vendor states and percent units in that adapter. Authorize each ID for the current tenant and caller, even if the original submission was authorized.
 
 ```ts
 const tools = defineTask({

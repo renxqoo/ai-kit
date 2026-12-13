@@ -12,21 +12,14 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import project from "../package.json";
-import { parseReleaseArgs, planRelease } from "./npm-release.js";
+import toolkit from "../toolkit/package.json";
+import { parseReleaseArgs, shouldPublish } from "./npm-release.js";
 
 const root = resolve(import.meta.dir, "..");
 const output = join(root, "dist/npm");
 const compiler = join(root, "node_modules/typescript/bin/tsc");
-const packages = ["core", "mcp", "cli"];
+const source = join(root, "toolkit");
 const registry = "https://registry.npmjs.org/";
-
-type Source = {
-  name: string;
-  version: string;
-  description: string;
-  exports: Record<string, string>;
-  dependencies: Record<string, string>;
-};
 
 type Artifact = {
   name: string;
@@ -48,87 +41,66 @@ function run(cmd: string[], cwd = root, capture = false) {
   return capture ? child.stdout!.toString().trim() : "";
 }
 
-function build(): Artifact[] {
+function build(): Artifact {
   mkdirSync(output, { recursive: true });
-  const scratch = mkdtempSync(join(output, ".build-"));
-  const versions = new Map<string, string>();
+  const dir = mkdtempSync(join(output, ".build-"));
   try {
-    run([process.execPath, compiler, "-p", "tsconfig.npm.json", "--outDir", scratch]);
-    return packages.map((pkg) => {
-      const source = join(root, "packages", pkg);
-      const dir = join(scratch, pkg);
-      const info: Source = JSON.parse(readFileSync(join(source, "package.json"), "utf8"));
-      const { name, version, description } = info;
-      // Only already-built libraries may be dependencies. This also checks release order.
-      const dependencies = { ...info.dependencies };
-      for (const [dep, spec] of Object.entries(dependencies)) {
-        if (spec === "workspace:*" && versions.has(dep)) dependencies[dep] = versions.get(dep)!;
-        assert(
-          !/^(workspace|link|file):/.test(dependencies[dep]!),
-          `Unresolved dependency: ${name} -> ${dep}`,
-        );
-      }
-      const exports = Object.fromEntries(
-        Object.entries(info.exports).map(([entry, path]) => {
-          assert(path.startsWith("./src/") && path.endsWith(".ts"), `Unsupported export ${path}`);
-          const base = "./dist/" + path.slice(6, -3);
-          return [entry, { types: base + ".d.ts", default: base + ".js" }];
-        }),
-      );
-      const manifest = {
-        name,
-        version,
-        description,
-        license: project.license,
-        repository: { ...project.repository, directory: "packages/" + pkg },
-        type: "module",
-        main: exports["."]!.default,
-        types: exports["."]!.types,
-        exports,
-        files: ["dist"],
-        dependencies,
-        publishConfig: { access: "public", registry },
-      };
-      renameSync(join(dir, "src"), join(dir, "dist"));
-      copyFileSync(join(source, "README.md"), join(dir, "README.md"));
-      copyFileSync(join(root, "LICENSE"), join(dir, "LICENSE"));
-      writeFileSync(join(dir, "package.json"), JSON.stringify(manifest, null, 2) + "\n");
-      const [packed] = JSON.parse(
-        run(
-          ["npm", "pack", "--ignore-scripts", "--json", "--cache", join(scratch, ".cache")],
-          dir,
-          true,
-        ),
-      );
-      const files = new Set<string>(packed.files.map((item: { path: string }) => item.path));
-      for (const file of files) {
-        assert(
-          !file.includes("__tests__") &&
-            /^(package\.json|README\.md|LICENSE|dist\/.+\.(js|d\.ts))$/.test(file),
-          `Unexpected file: ${file}`,
-        );
-      }
+    run([process.execPath, compiler, "-p", "tsconfig.npm.json", "--outDir", join(dir, "dist")]);
+    const { name, version, description, dependencies } = toolkit;
+    for (const [dep, spec] of Object.entries(dependencies)) {
+      assert(!/^(workspace|link|file):/.test(spec), `Unresolved dependency: ${dep}`);
+    }
+    const exports = Object.fromEntries(
+      Object.entries(toolkit.exports).map(([entry, path]) => {
+        assert(path.startsWith("./src/") && path.endsWith(".ts"), `Unsupported export ${path}`);
+        const base = "./dist/" + path.slice(6, -3);
+        return [entry, { types: base + ".d.ts", default: base + ".js" }];
+      }),
+    );
+    const manifest = {
+      name,
+      version,
+      description,
+      license: project.license,
+      repository: { ...project.repository, directory: "toolkit" },
+      type: "module",
+      main: exports["."]!.default,
+      types: exports["."]!.types,
+      exports,
+      files: ["dist"],
+      dependencies,
+      publishConfig: { access: "public", registry },
+    };
+    copyFileSync(join(source, "README.md"), join(dir, "README.md"));
+    copyFileSync(join(root, "LICENSE"), join(dir, "LICENSE"));
+    writeFileSync(join(dir, "package.json"), JSON.stringify(manifest, null, 2) + "\n");
+    const [packed] = JSON.parse(
+      run(["npm", "pack", "--ignore-scripts", "--json", "--cache", join(dir, ".cache")], dir, true),
+    );
+    const files = new Set<string>(packed.files.map((item: { path: string }) => item.path));
+    for (const file of files) {
       assert(
-        files.has("README.md") && files.has("LICENSE"),
-        `Missing README or license for ${name}`,
+        !file.includes("__tests__") &&
+          /^(package\.json|README\.md|LICENSE|dist\/.+\.(js|d\.ts))$/.test(file),
+        `Unexpected file: ${file}`,
       );
-      for (const spec of Object.values(exports)) {
-        for (const path of Object.values(spec))
-          assert(files.has(path.slice(2)), `Missing ${name} export: ${path}`);
-      }
-      const file = join(output, packed.filename);
-      renameSync(join(dir, packed.filename), file);
-      versions.set(name, version);
-      console.log(`Packed ${file} (${files.size} files)`);
-      const entries = Object.keys(exports).map((key) => name + key.slice(1));
-      return { name, version, file, entries, integrity: packed.integrity };
-    });
+    }
+    assert(files.has("README.md") && files.has("LICENSE"), `Missing README or license for ${name}`);
+    for (const spec of Object.values(exports)) {
+      for (const path of Object.values(spec))
+        assert(files.has(path.slice(2)), `Missing ${name} export: ${path}`);
+    }
+    const file = join(output, packed.filename);
+    renameSync(join(dir, packed.filename), file);
+    console.log(`Packed ${file} (${files.size} files)`);
+    const entries = Object.keys(exports).map((key) => name + key.slice(1));
+    return { name, version, file, entries, integrity: packed.integrity };
   } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 
-function verify(artifacts: Artifact[]) {
+function verify({ file, entries }: Artifact) {
   const cwd = mkdtempSync(join(tmpdir(), "ai-kit-npm-"));
   try {
     writeFileSync(join(cwd, "package.json"), JSON.stringify({ private: true, type: "module" }));
@@ -141,7 +113,7 @@ function verify(artifacts: Artifact[]) {
         "--prefer-offline",
         "--ignore-scripts",
         "zod@^4",
-        ...artifacts.map((a) => a.file),
+        file,
       ],
       cwd,
     );
@@ -159,7 +131,6 @@ function verify(artifacts: Artifact[]) {
       ],
       cwd,
     );
-    const entries = artifacts.flatMap((a) => a.entries);
     for (const runtime of ["node", process.execPath]) {
       const result = run([runtime, "consumer.js", ...entries], cwd, true);
       assert.deepEqual(JSON.parse(result), {
@@ -189,38 +160,41 @@ function publishedIntegrity(id: string): string | undefined {
   return value;
 }
 
-function release(artifacts: Artifact[], publish: boolean) {
-  if (publish) run(["npm", "whoami", "--registry", registry]);
-  const pending = publish ? planRelease(artifacts, publishedIntegrity) : artifacts;
-  if (!pending.length) console.log("All packages already match the registry.");
-  for (const { name, version, file, integrity } of pending) {
-    const digest = createHash("sha512").update(readFileSync(file)).digest("base64");
-    assert.equal("sha512-" + digest, integrity, `Archive changed after packing: ${name}`);
-    const args = [
-      "npm",
-      "publish",
-      file,
-      "--registry",
-      registry,
-      "--access",
-      "public",
-      "--ignore-scripts",
-    ];
-    if (publish) {
-      run(args);
-    } else {
-      const result = JSON.parse(
-        run([...args, "--dry-run", "--offline", "--json", "--loglevel=error"], root, true),
-      );
-      const metadata = result[name] ?? result;
-      assert.equal(metadata.id, name + "@" + version);
-      assert.equal(metadata.integrity, integrity);
-      console.log(`Dry run passed for ${metadata.id} (no upload)`);
+function release(artifact: Artifact, publish: boolean) {
+  const { name, version, file, integrity } = artifact;
+  if (publish) {
+    run(["npm", "whoami", "--registry", registry]);
+    if (!shouldPublish(artifact, publishedIntegrity)) {
+      console.log(`${name}@${version} already matches the registry.`);
+      return;
     }
+  }
+  const digest = createHash("sha512").update(readFileSync(file)).digest("base64");
+  assert.equal("sha512-" + digest, integrity, `Archive changed after packing: ${name}`);
+  const args = [
+    "npm",
+    "publish",
+    file,
+    "--registry",
+    registry,
+    "--access",
+    "public",
+    "--ignore-scripts",
+  ];
+  if (publish) {
+    run(args);
+  } else {
+    const result = JSON.parse(
+      run([...args, "--dry-run", "--offline", "--json", "--loglevel=error"], root, true),
+    );
+    const metadata = result[name] ?? result;
+    assert.equal(metadata.id, name + "@" + version);
+    assert.equal(metadata.integrity, integrity);
+    console.log(`Dry run passed for ${metadata.id} (no upload)`);
   }
 }
 
 const { action, publish } = parseReleaseArgs(process.argv.slice(2));
-const artifacts = build();
-if (action !== "pack") verify(artifacts);
-if (action === "release") release(artifacts, publish);
+const artifact = build();
+if (action !== "pack") verify(artifact);
+if (action === "release") release(artifact, publish);

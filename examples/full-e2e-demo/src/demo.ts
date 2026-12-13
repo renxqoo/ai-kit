@@ -14,12 +14,12 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { CliIo } from "@ai-kit/cli";
-import { createJwksBearerVerifier } from "@ai-kit/core/auth-bearer";
-import { createHttpCatalog } from "@ai-kit/core/catalog";
-import { createRuntime } from "@ai-kit/core/runtime";
-import { createLruCacheStore } from "@ai-kit/core/store";
-import { createHttpMcpHandler } from "@ai-kit/mcp";
+import type { CliIo } from "@myriosx/toolkit/cli";
+import { createJwksBearerVerifier } from "@myriosx/toolkit/core/auth-bearer";
+import { createHttpCatalog } from "@myriosx/toolkit/core/catalog";
+import { createRuntime } from "@myriosx/toolkit/core/runtime";
+import { createLruCacheStore } from "@myriosx/toolkit/core/store";
+import { createHttpMcpHandler } from "@myriosx/toolkit/mcp";
 import { createDemoCli } from "./cli.js";
 import { startMockGateway } from "./mock-gateway.js";
 

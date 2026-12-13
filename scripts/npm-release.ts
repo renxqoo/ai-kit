@@ -20,20 +20,18 @@ export function parseReleaseArgs(args: string[]) {
   return { action, publish: values.publish === true };
 }
 
-// Resolve the entire plan before the first upload. A retry skips only byte-identical versions.
-export function planRelease<T extends { name: string; version: string; integrity: string }>(
-  artifacts: T[],
+/** An interrupted publish can be retried only with byte-identical contents. */
+export function shouldPublish(
+  { name, version, integrity }: { name: string; version: string; integrity: string },
   lookup: (id: string) => string | undefined,
-): T[] {
-  return artifacts.filter(({ name, version, integrity }) => {
-    const id = name + "@" + version;
-    const published = lookup(id);
-    if (published === undefined) return true;
-    assert.equal(
-      published,
-      integrity,
-      `${id} already exists with different contents. Bump its version.`,
-    );
-    return false;
-  });
+): boolean {
+  const id = name + "@" + version;
+  const published = lookup(id);
+  if (published === undefined) return true;
+  assert.equal(
+    published,
+    integrity,
+    `${id} already exists with different contents. Bump its version.`,
+  );
+  return false;
 }

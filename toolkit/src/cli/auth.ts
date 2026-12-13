@@ -1,0 +1,245 @@
+import { assertSafeOAuthUrl, type OAuthGrantFlow } from "../core/auth/index.js";
+import { ValidationError } from "../core/errors/index.js";
+import type { StructuredData } from "../core/tool/contract-entry.js";
+import { assertNoExtraArgs, duplicateArgument, parseBool } from "./argv.js";
+import type { CliIo, CreateCliOptions } from "./types.js";
+
+const AUTH_SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
+  login:
+    "login [--scope <scope>] [--port <n>] [--flow authorization_code|device|client_credentials] [--no-wait] [--device-code <code>]",
+  status: "status",
+  logout: "logout",
+  register:
+    "register [--token <initialAccessToken>] [--name <clientName>] [--flow <flow>] [--redirect-uri <uri>]",
+};
+
+export async function handleAuth(
+  options: Pick<CreateCliOptions, "name" | "authManager" | "openBrowser">,
+  args: readonly string[],
+  io: CliIo,
+  human: boolean,
+  interactiveRun: boolean,
+  signal?: AbortSignal,
+): Promise<StructuredData | undefined> {
+  const auth = options.authManager;
+  if (!auth) {
+    throw new ValidationError({
+      subtype: "auth_not_configured",
+      message: `CLI "${options.name}" does not have OAuth 2.1 authentication configured`,
+    });
+  }
+
+  const [sub, ...rest] = args;
+  if (!sub || sub === "-h" || sub === "--help") {
+    io.stdout.write(
+      `Usage: ${options.name} auth <login|status|logout|register>\n` +
+        `  ${AUTH_SUBCOMMAND_USAGE.login}\n` +
+        `  ${AUTH_SUBCOMMAND_USAGE.status}\n` +
+        `  ${AUTH_SUBCOMMAND_USAGE.logout}\n` +
+        `  ${AUTH_SUBCOMMAND_USAGE.register}\n`,
+    );
+    return;
+  }
+
+  if (!Object.hasOwn(AUTH_SUBCOMMAND_USAGE, sub)) {
+    throw new ValidationError({
+      subtype: "unknown_command",
+      message: `Unknown auth subcommand "${sub}"`,
+      hint: `Run \`${options.name} auth --help\` for available auth commands`,
+    });
+  }
+
+  if (rest.includes("-h") || rest.includes("--help")) {
+    io.stdout.write(`Usage: ${options.name} auth ${AUTH_SUBCOMMAND_USAGE[sub]}\n`);
+    return;
+  }
+
+  if (sub === "status") {
+    assertNoExtraArgs(rest, `${options.name} auth status`);
+    return { ...(await auth.status()) };
+  }
+
+  if (sub === "logout") {
+    assertNoExtraArgs(rest, `${options.name} auth logout`);
+    return auth.logout(signal);
+  }
+
+  if (sub === "register") {
+    const parsed = parseSimpleFlags(rest, ["token", "name", "flow", "redirect-uri"]);
+    const flow = parseFlowArg(parsed.flow);
+    const client = await auth.register({
+      initialAccessToken: parsed.token,
+      clientName: parsed.name ?? options.name,
+      flow,
+      redirectUris: parsed["redirect-uri"] ? [parsed["redirect-uri"]] : undefined,
+      signal,
+    });
+    return { registered: true, clientId: client.clientId };
+  }
+
+  // sub === "login"
+  const parsed = parseSimpleFlags(rest, ["flow", "scope", "device-code", "port"], ["no-wait"]);
+  const flow = parseFlowArg(parsed.flow);
+  const noWait =
+    parsed["no-wait"] !== undefined ? parseBool(parsed["no-wait"], "--no-wait") : false;
+  const callbackPort = parsed.port !== undefined ? parsePortArg(parsed.port) : undefined;
+
+  const browserOpener =
+    typeof options.openBrowser === "function"
+      ? options.openBrowser
+      : options.openBrowser !== false &&
+          interactiveRun &&
+          Boolean(io.stdout.isTTY) &&
+          !process.env.CI &&
+          !process.env.SSH_CONNECTION
+        ? openSystemBrowser
+        : undefined;
+
+  const res = await auth.login({
+    flow,
+    scope: parsed.scope,
+    noWait,
+    deviceCode: parsed["device-code"],
+    callbackPort,
+    signal,
+    ...(browserOpener ? { openBrowser: browserOpener } : {}),
+    // Always emit interactive login guidance to stderr (never stdout) so `--json` never hangs silently.
+    onDevicePrompt(info) {
+      const url = info.verification_uri_complete ?? info.verification_uri;
+      io.stderr.write(
+        `Open ${url} and enter code: ${info.user_code}\nWaiting for authorization...\n`,
+      );
+    },
+    onBrowserUrl(url) {
+      io.stderr.write(
+        `Open this URL in your browser to log in:\n  ${url}\nWaiting for authorization...\n`,
+      );
+    },
+  });
+  if (res.status === "pending_device_authorization") {
+    if (human) {
+      io.stderr.write(
+        `Complete authorization at ${res.device.verification_uri_complete ?? res.device.verification_uri} (code: ${res.device.user_code}).\n` +
+          `Then run: ${options.name} auth login --device-code ${res.device.device_code}\n`,
+      );
+    }
+    return { ...res.device };
+  }
+  return {
+    authenticated: true,
+    flow: res.flow,
+    subject: res.identity.subject,
+    ...(res.identity.name ? { name: res.identity.name } : {}),
+  };
+}
+
+function parseFlowArg(flow: string | undefined): OAuthGrantFlow | undefined {
+  if (!flow) return undefined;
+  if (flow === "device" || flow === "authorization_code" || flow === "client_credentials") {
+    return flow;
+  }
+  throw new ValidationError({
+    subtype: "invalid_flow",
+    message: `Unsupported OAuth flow "${flow}" (use device, authorization_code, or client_credentials)`,
+  });
+}
+
+function parsePortArg(raw: string): number {
+  if (!/^\d+$/.test(raw)) {
+    throw new ValidationError({
+      subtype: "invalid_port",
+      message: `--port must be an integer between 0 and 65535`,
+      details: { param: "--port" },
+    });
+  }
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new ValidationError({
+      subtype: "invalid_port",
+      message: `--port must be an integer between 0 and 65535`,
+      details: { param: "--port" },
+    });
+  }
+  return port;
+}
+
+function parseSimpleFlags(
+  argv: readonly string[],
+  valueFlags: readonly string[],
+  boolFlags: readonly string[] = [],
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  const valSet = new Set(valueFlags);
+  const boolSet = new Set(boolFlags);
+
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i]!;
+    if (!token.startsWith("--")) {
+      throw new ValidationError({
+        subtype: "unexpected_argument",
+        message: `Unexpected argument "${token}"`,
+      });
+    }
+    const eq = token.indexOf("=");
+    const name = token.slice(2, eq < 0 ? undefined : eq);
+    const inline = eq < 0 ? undefined : token.slice(eq + 1);
+
+    if (Object.hasOwn(out, name)) throw duplicateArgument("--" + name);
+    if (boolSet.has(name)) {
+      out[name] = inline ?? (/^(?:true|false|1|0)$/.test(argv[i + 1] ?? "") ? argv[++i]! : "true");
+      continue;
+    }
+    if (valSet.has(name)) {
+      const val = inline ?? argv[++i];
+      if (!val || (inline === undefined && val.startsWith("--"))) {
+        throw new ValidationError({
+          subtype: "missing_required",
+          message: `Flag --${name} requires a value`,
+          details: { param: `--${name}` },
+        });
+      }
+      out[name] = val;
+      continue;
+    }
+    throw new ValidationError({
+      subtype: "unknown_argument",
+      message: `Unknown flag --${name}`,
+      details: { param: `--${name}` },
+    });
+  }
+  return out;
+}
+
+function openSystemBrowser(rawUrl: string): void {
+  let safeUrl: string;
+  try {
+    safeUrl = assertSafeOAuthUrl(rawUrl, "authorization_endpoint");
+  } catch {
+    return;
+  }
+
+  try {
+    if (process.platform === "win32") {
+      // Pass URL strictly via environment variable — NEVER through `cmd /c start`, which splits on `&` and allows shell injection.
+      Bun.spawn(
+        [
+          "powershell.exe",
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "Start-Process -FilePath $env:AI_KIT_AUTH_URL",
+        ],
+        {
+          env: { ...process.env, AI_KIT_AUTH_URL: safeUrl },
+          stdout: "ignore",
+          stderr: "ignore",
+        },
+      );
+      return;
+    }
+    const cmd = process.platform === "darwin" ? ["open", safeUrl] : ["xdg-open", safeUrl];
+    Bun.spawn(cmd, { stdout: "ignore", stderr: "ignore" });
+  } catch {
+    // Ignore when system browser launcher is unavailable (URL is already printed to stderr).
+  }
+}

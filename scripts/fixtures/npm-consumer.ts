@@ -1,10 +1,24 @@
 import { strict as assert } from "node:assert";
-import { createCli, defineTool, defineTask, defineService } from "@ai-kit/cli";
-import { startLoopbackCallbackServer } from "@ai-kit/core/auth";
-import { createRuntime } from "@ai-kit/core/runtime";
-import { withSqliteLock } from "@ai-kit/core/store-local";
-import { createMcpServer } from "@ai-kit/mcp";
+import {
+  createCli,
+  createRuntime,
+  createMcpServer,
+  defineTool,
+  defineTask,
+  defineService,
+} from "@myriosx/toolkit";
+import * as core from "@myriosx/toolkit/core";
+import * as cli from "@myriosx/toolkit/cli";
+import * as mcp from "@myriosx/toolkit/mcp";
+import { startLoopbackCallbackServer } from "@myriosx/toolkit/core/auth";
+import { withSqliteLock } from "@myriosx/toolkit/core/store-local";
 import { z } from "zod";
+
+assert.equal(defineTool, core.defineTool);
+assert.equal(defineTool, cli.defineTool);
+assert.equal(createRuntime, core.createRuntime);
+assert.equal(createCli, cli.createCli);
+assert.equal(createMcpServer, mcp.createMcpServer);
 
 for (const entry of process.argv.slice(2)) await import(entry);
 

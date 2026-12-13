@@ -1,5 +1,10 @@
-import { ApiError, InternalError, PolicyError, ValidationError } from "@ai-kit/core/errors";
-import type { TransactionalStore } from "@ai-kit/core/store";
+import {
+  ApiError,
+  InternalError,
+  PolicyError,
+  ValidationError,
+} from "@myriosx/toolkit/core/errors";
+import type { TransactionalStore } from "@myriosx/toolkit/core/store";
 import * as z from "zod";
 
 export const environment = z.enum(["staging", "prod"]);

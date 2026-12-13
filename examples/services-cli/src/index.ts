@@ -1,9 +1,9 @@
 #!/usr/bin/env bun
 import { join } from "node:path";
-import { createCli, defineTask, defineTool, resolveOutcome } from "@ai-kit/cli";
-import { PolicyError } from "@ai-kit/core/errors";
-import { runIdempotent } from "@ai-kit/core/runtime";
-import { createFileStore } from "@ai-kit/core/store-local";
+import { createCli, defineTask, defineTool, resolveOutcome } from "@myriosx/toolkit/cli";
+import { PolicyError } from "@myriosx/toolkit/core/errors";
+import { runIdempotent } from "@myriosx/toolkit/core/runtime";
+import { createFileStore } from "@myriosx/toolkit/core/store-local";
 import { z } from "zod";
 import { demoJobs } from "./jobs.js";
 import { text } from "./text.js";

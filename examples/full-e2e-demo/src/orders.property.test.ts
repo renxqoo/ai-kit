@@ -1,5 +1,5 @@
 import { expect, it } from "bun:test";
-import { createHttpCatalog, createRuntime, type ToolRuntime } from "@ai-kit/core";
+import { createHttpCatalog, createRuntime, type ToolRuntime } from "@myriosx/toolkit/core";
 import { startMockGateway } from "./mock-gateway.js";
 
 async function withOrders(check: (runtime: ToolRuntime) => Promise<void>) {

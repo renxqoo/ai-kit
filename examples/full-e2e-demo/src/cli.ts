@@ -14,7 +14,7 @@
  *   bun src/cli.ts orders refund --id ord-1001 --reason "duplicate" --yes
  *   bun src/cli.ts auth logout
  */
-import { createGatewayCli, defineTool } from "@ai-kit/cli";
+import { createGatewayCli, defineTool } from "@myriosx/toolkit/cli";
 
 export interface CreateDemoCliOptions {
   gatewayUrl: string;

@@ -1,11 +1,11 @@
 ---
 name: ai-kit-cli
-description: Use any CLI built with @ai-kit/cli reliably from an AI agent. Covers OAuth 2.1 login checks, dynamic tool discovery (`tools` / `describe`), structured JSON invocation, write-operation safety (`--dry-run`, `--yes`, `--idempotency-key`), pagination, and deterministic exit-code recovery.
+description: Use any CLI built with @myriosx/toolkit/cli reliably from an AI agent. Covers OAuth 2.1 login checks, dynamic tool discovery (`tools` / `describe`), structured JSON invocation, write-operation safety (`--dry-run`, `--yes`, `--idempotency-key`), pagination, and deterministic exit-code recovery.
 ---
 
 # Using an `ai-kit` CLI
 
-Every CLI built on `@ai-kit/cli` shares one consistent machine contract, even when tools are loaded dynamically from a gateway per logged-in account.
+Every CLI built on `@myriosx/toolkit/cli` shares one consistent machine contract, even when tools are loaded dynamically from a gateway per logged-in account.
 
 ## Standard Workflow
 

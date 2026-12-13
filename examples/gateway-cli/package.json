@@ -1,8 +1,8 @@
 {
-  "name": "@ai-kit/example-gateway-cli",
+  "name": "toolkit-example-gateway-cli",
   "private": true,
   "type": "module",
   "dependencies": {
-    "@ai-kit/cli": "workspace:*"
+    "@myriosx/toolkit": "workspace:*"
   }
 }

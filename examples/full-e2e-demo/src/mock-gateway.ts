@@ -12,10 +12,10 @@
  * - Unified RPC (`POST /v1/tools/:name/invoke`) + Declarative REST (`GET /api/docs/:id`)
  */
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { AiKitError, ApiError, ValidationError } from "@ai-kit/core/errors";
-import { runIdempotent } from "@ai-kit/core/runtime";
-import { createMemoryStore } from "@ai-kit/core/store";
-import { isPlainRecord, validateToolInput, type ToolDescriptor } from "@ai-kit/core/tool";
+import { AiKitError, ApiError, ValidationError } from "@myriosx/toolkit/core/errors";
+import { runIdempotent } from "@myriosx/toolkit/core/runtime";
+import { createMemoryStore } from "@myriosx/toolkit/core/store";
+import { isPlainRecord, validateToolInput, type ToolDescriptor } from "@myriosx/toolkit/core/tool";
 
 export interface DemoAccount {
   subject: string;

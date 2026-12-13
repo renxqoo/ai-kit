@@ -1,6 +1,6 @@
 ---
 name: ai-kit-builder
-description: Build agent-native CLI + Local MCP + Remote Streamable HTTP MCP tools using the @ai-kit/core, @ai-kit/cli, and @ai-kit/mcp Bun SDKs. Use when binding existing clients, RPC services or company HTTP APIs, connecting an OAuth 2.1 dynamic tool gateway, or adding typed local extension tools.
+description: Build agent-native CLI + Local MCP + Remote Streamable HTTP MCP tools using the @myriosx/toolkit/core, @myriosx/toolkit/cli, and @myriosx/toolkit/mcp Bun SDKs. Use when binding existing clients, RPC services or company HTTP APIs, connecting an OAuth 2.1 dynamic tool gateway, or adding typed local extension tools.
 ---
 
 # Building Tools with `ai-kit`
@@ -22,7 +22,7 @@ Deliver a clean, zero-hardcoding, Bun-native tool package that exposes one tool 
 ### 1. Define Static/Local Tools (when needed)
 
 ```ts
-import { defineTool } from "@ai-kit/core";
+import { defineTool } from "@myriosx/toolkit/core";
 import * as z from "zod";
 
 export const cancelOrder = defineTool({
@@ -52,7 +52,7 @@ Map provider-specific response semantics explicitly with `resolveOutcome` or `cr
 
 ### 2. When the service uses OAuth 2.1 (RFC 8414 / 8628 / 7591 / 8707 / 9728)
 
-- **CLI + Local stdio MCP**: use `createGatewayCli({ name, gateway, stateDir, oauth: { clientId, scopes } })` from `@ai-kit/cli`. Configure `oauth.issuer` if separate. The returned app exposes `runtime` and `authManager`. Keep the prior `stateDir` and `oauth.namespace` when migrating a known gateway.
+- **CLI + Local stdio MCP**: use `createGatewayCli({ name, gateway, stateDir, oauth: { clientId, scopes } })` from `@myriosx/toolkit/cli`. Configure `oauth.issuer` if separate. The returned app exposes `runtime` and `authManager`. Keep the prior `stateDir` and `oauth.namespace` when migrating a known gateway.
 - **Remote Streamable HTTP MCP**: never use `createFileStore`! Use `createLruCacheStore()` for `createHttpCatalog`, pass `oauth: { resource, authorizationServers, verifyBearer }` into `createHttpMcpHandler`, and serve with `Bun.serve({ fetch: mcp.fetch })`.
 - If a gateway does not expose `/.well-known/oauth-authorization-server`, pass explicit `endpoints` to `createOAuth21Manager`.
 

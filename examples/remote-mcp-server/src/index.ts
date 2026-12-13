@@ -1,12 +1,12 @@
 /**
  * Example 3: Multi-tenant Remote Streamable HTTP MCP Server powered by `Bun.serve`.
- * Uses stateless `@ai-kit/core` subpath imports so `bun:sqlite` / `node:fs` are never loaded.
+ * Uses stateless `@myriosx/toolkit/core` subpath imports so `bun:sqlite` / `node:fs` are never loaded.
  */
-import { createIntrospectionVerifier } from "@ai-kit/core/auth-bearer";
-import { createHttpCatalog } from "@ai-kit/core/catalog";
-import { createRuntime } from "@ai-kit/core/runtime";
-import { createLruCacheStore } from "@ai-kit/core/store";
-import { createHttpMcpHandler } from "@ai-kit/mcp";
+import { createIntrospectionVerifier } from "@myriosx/toolkit/core/auth-bearer";
+import { createHttpCatalog } from "@myriosx/toolkit/core/catalog";
+import { createRuntime } from "@myriosx/toolkit/core/runtime";
+import { createLruCacheStore } from "@myriosx/toolkit/core/store";
+import { createHttpMcpHandler } from "@myriosx/toolkit/mcp";
 
 const rawPort = process.env.PORT ?? "3000";
 const port = /^\d+$/.test(rawPort) ? Number(rawPort) : Number.NaN;

@@ -1,10 +1,9 @@
 {
-  "name": "@ai-kit/example-ops-cli",
+  "name": "toolkit-example-ops-cli",
   "private": true,
   "type": "module",
   "dependencies": {
-    "@ai-kit/cli": "workspace:*",
-    "@ai-kit/core": "workspace:*",
+    "@myriosx/toolkit": "workspace:*",
     "zod": "^4.0.0"
   }
 }

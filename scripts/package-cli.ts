@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { executableName, sha256 } from "../packages/cli/src/install.js";
+import { executableName, sha256 } from "../toolkit/src/cli/install.js";
 
 function run(cmd: string[]) {
   const result = Bun.spawnSync({

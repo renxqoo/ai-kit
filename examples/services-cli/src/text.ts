@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import { defineService } from "@ai-kit/cli";
+import { defineService } from "@myriosx/toolkit/cli";
 
 // A real, offline client library. The service chooses the public operations and output shape.
 const inputSchema = {

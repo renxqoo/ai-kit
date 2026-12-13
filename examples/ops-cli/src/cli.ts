@@ -1,5 +1,5 @@
-import { createCli, defineTool } from "@ai-kit/cli";
-import type { TransactionalStore } from "@ai-kit/core/store";
+import { createCli, defineTool } from "@myriosx/toolkit/cli";
+import type { TransactionalStore } from "@myriosx/toolkit/core/store";
 import * as z from "zod";
 import { createDeployments, environment, releases, version } from "./deployments.js";
 

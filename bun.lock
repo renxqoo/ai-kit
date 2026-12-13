@@ -11,103 +11,63 @@
       },
     },
     "examples/full-e2e-demo": {
-      "name": "@ai-kit/example-full-e2e-demo",
+      "name": "toolkit-example-full-e2e-demo",
       "dependencies": {
-        "@ai-kit/cli": "workspace:*",
-        "@ai-kit/core": "workspace:*",
-        "@ai-kit/mcp": "workspace:*",
+        "@myriosx/toolkit": "workspace:*",
       },
     },
     "examples/gateway-cli": {
-      "name": "@ai-kit/example-gateway-cli",
+      "name": "toolkit-example-gateway-cli",
       "dependencies": {
-        "@ai-kit/cli": "workspace:*",
+        "@myriosx/toolkit": "workspace:*",
       },
     },
     "examples/ops-cli": {
-      "name": "@ai-kit/example-ops-cli",
+      "name": "toolkit-example-ops-cli",
       "dependencies": {
-        "@ai-kit/cli": "workspace:*",
-        "@ai-kit/core": "workspace:*",
+        "@myriosx/toolkit": "workspace:*",
         "zod": "^4.0.0",
       },
     },
     "examples/remote-mcp-server": {
-      "name": "@ai-kit/example-remote-mcp",
+      "name": "toolkit-example-remote-mcp",
       "dependencies": {
-        "@ai-kit/core": "workspace:*",
-        "@ai-kit/mcp": "workspace:*",
+        "@myriosx/toolkit": "workspace:*",
       },
     },
     "examples/services-cli": {
-      "name": "@ai-kit/example-services-cli",
+      "name": "toolkit-example-services-cli",
       "dependencies": {
-        "@ai-kit/cli": "workspace:*",
-        "@ai-kit/core": "workspace:*",
+        "@myriosx/toolkit": "workspace:*",
         "zod": "^4.0.0",
       },
     },
     "examples/static-cli": {
-      "name": "@ai-kit/example-static-cli",
+      "name": "toolkit-example-static-cli",
       "dependencies": {
-        "@ai-kit/cli": "workspace:*",
+        "@myriosx/toolkit": "workspace:*",
         "zod": "^4.0.0",
       },
     },
-    "packages/cli": {
-      "name": "@ai-kit/cli",
+    "toolkit": {
+      "name": "@myriosx/toolkit",
       "version": "0.1.0",
       "dependencies": {
-        "@ai-kit/core": "workspace:*",
-        "@ai-kit/mcp": "workspace:*",
-      },
-      "devDependencies": {
-        "zod": "^4.0.0",
-      },
-    },
-    "packages/core": {
-      "name": "@ai-kit/core",
-      "version": "0.1.0",
-      "dependencies": {
-        "zod": "^4.0.0",
-      },
-    },
-    "packages/mcp": {
-      "name": "@ai-kit/mcp",
-      "version": "0.1.0",
-      "dependencies": {
-        "@ai-kit/core": "workspace:*",
         "@modelcontextprotocol/sdk": "^1.26.0",
         "@types/node": "^22.0.0 || ^24.0.0 || ^26.0.0",
+        "zod": "^4.0.0",
       },
       "devDependencies": {
         "ajv": "^8.20.0",
-        "zod": "^4.0.0",
       },
     },
   },
   "packages": {
-    "@ai-kit/cli": ["@ai-kit/cli@workspace:packages/cli"],
-
-    "@ai-kit/core": ["@ai-kit/core@workspace:packages/core"],
-
-    "@ai-kit/example-full-e2e-demo": ["@ai-kit/example-full-e2e-demo@workspace:examples/full-e2e-demo"],
-
-    "@ai-kit/example-gateway-cli": ["@ai-kit/example-gateway-cli@workspace:examples/gateway-cli"],
-
-    "@ai-kit/example-ops-cli": ["@ai-kit/example-ops-cli@workspace:examples/ops-cli"],
-
-    "@ai-kit/example-remote-mcp": ["@ai-kit/example-remote-mcp@workspace:examples/remote-mcp-server"],
-
-    "@ai-kit/example-services-cli": ["@ai-kit/example-services-cli@workspace:examples/services-cli"],
-
-    "@ai-kit/example-static-cli": ["@ai-kit/example-static-cli@workspace:examples/static-cli"],
-
-    "@ai-kit/mcp": ["@ai-kit/mcp@workspace:packages/mcp"],
-
     "@hono/node-server": ["@hono/node-server@2.1.11", "", { "peerDependencies": { "hono": "^4 || ^5.0.0-0" } }, "sha512-KzKz9vl4vvr1vgLHamj+g5uonbrj5NwAdO3yzOS6cd2HjALVeOgTgeZOyAzNxejbkfOOPIcvuf/Tg8l1pEFLog=="],
 
     "@modelcontextprotocol/sdk": ["@modelcontextprotocol/sdk@1.32.2", "", { "dependencies": { "@hono/node-server": "^1.19.9 || ^2.0.5", "ajv": "^8.17.1", "ajv-formats": "^3.0.1", "content-type": "^1.0.5", "cors": "^2.8.5", "cross-spawn": "^7.0.5", "eventsource": "^3.0.2", "eventsource-parser": "^3.0.0", "express": "^5.2.1", "express-rate-limit": "^8.2.1", "hono": "^4.11.4", "jose": "^6.1.3", "json-schema-typed": "^8.0.2", "pkce-challenge": "^5.0.0", "raw-body": "^3.0.0", "zod": "^3.25 || ^4.0", "zod-to-json-schema": "^3.25.1" }, "peerDependencies": { "@cfworker/json-schema": "^4.1.1" }, "optionalPeers": ["@cfworker/json-schema"] }, "sha512-SWsVtH/0vULSQStoZ6xxH2K09Li8fXYTMC64ZeogCdpZ3XSi1eCPOByV1OpuJxuI3OcmHhosDWYyii07tpPsLw=="],
+
+    "@myriosx/toolkit": ["@myriosx/toolkit@workspace:toolkit"],
 
     "@types/bun": ["@types/bun@1.4.5", "", { "dependencies": { "bun-types": "1.4.5" } }, "sha512-DpgwNI9z0L1S0gtb45QLCWgwCUcMLnsHYMJHQvpNj7erGiCGBvpggltAIeARrtobNMKMuy0UP7i56tKKgwFs/Q=="],
 
@@ -278,6 +238,18 @@
     "statuses": ["statuses@2.0.2", "", {}, "sha512-DvEy55V3DB7uknRo+4iOGT5fP1slR8wQohVdknigZPMpMstaKJQWhwiYBACJE3Ul2pTnATihhBYnRhZQHGBiRw=="],
 
     "toidentifier": ["toidentifier@1.0.1", "", {}, "sha512-o5sSPKEkg/DIQNmH43V0/uerLrpzVedkUh8tGNvaeXpfpuwjKenlSox/2O/BTlZUtEe+JG7s5YhEz608PlAHRA=="],
+
+    "toolkit-example-full-e2e-demo": ["toolkit-example-full-e2e-demo@workspace:examples/full-e2e-demo"],
+
+    "toolkit-example-gateway-cli": ["toolkit-example-gateway-cli@workspace:examples/gateway-cli"],
+
+    "toolkit-example-ops-cli": ["toolkit-example-ops-cli@workspace:examples/ops-cli"],
+
+    "toolkit-example-remote-mcp": ["toolkit-example-remote-mcp@workspace:examples/remote-mcp-server"],
+
+    "toolkit-example-services-cli": ["toolkit-example-services-cli@workspace:examples/services-cli"],
+
+    "toolkit-example-static-cli": ["toolkit-example-static-cli@workspace:examples/static-cli"],
 
     "type-is": ["type-is@2.1.0", "", { "dependencies": { "content-type": "^2.0.0", "media-typer": "^1.1.0", "mime-types": "^3.0.0" } }, "sha512-faYHw0anBbc/kWF3zFTEnxSFOAGUX9GFbOBthvDdLsIlEoWOFOtS0zgCiQYwIskL9iGXZL3kAXD8OoZ4GmMATA=="],
 

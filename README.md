@@ -1,6 +1,8 @@
-# ai-kit
+# @myriosx/toolkit
 
 Expose functions, existing clients and service APIs through **CLI**, **local stdio MCP** and **remote Streamable HTTP MCP**. Register operations once and share validation, execution policies and results across the three interfaces. HTTP gateways, dynamic catalogs and OAuth are optional.
+
+Install the SDK with `npm install @myriosx/toolkit`. The [package guide](toolkit/README.md) shows how to use the root entry and the `/core`, `/cli` and `/mcp` subpaths. All ship in the same package.
 
 See [how to connect a service](docs/operations.md) or try the local library without a server.
 
@@ -87,10 +89,10 @@ bun run ops rollback --env staging --yes
 
 ## Build a CLI
 
-In a Bun workspace that depends on `@ai-kit/cli` and `zod`, define a local tool and pass it directly to `createCli`.
+In a Bun workspace that depends on `@myriosx/toolkit` and `zod`, define a local tool and pass it directly to `createCli`.
 
 ```ts
-import { createCli, defineTool } from "@ai-kit/cli";
+import { createCli, defineTool } from "@myriosx/toolkit";
 import * as z from "zod";
 
 const greet = defineTool({
@@ -106,7 +108,7 @@ await createCli({ name: "demo", tools: [greet] }).run();
 For an [OAuth gateway](examples/gateway-cli/src/index.ts), use the same CLI for login, discovery and execution.
 
 ```ts
-import { createGatewayCli } from "@ai-kit/cli";
+import { createGatewayCli } from "@myriosx/toolkit";
 
 await createGatewayCli({
   name: "company",
@@ -135,13 +137,13 @@ For read tools that declare a string `nextToken` and return paginated arrays, `-
 
 ## Workspace Packages
 
-| Package                                           | Role                                                                                                                                                                   |
-| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`packages/core`](packages/core) (`@ai-kit/core`) | Stateless tool runtime, Zod/JSON Schema validation, WritePolicy, HTTP client, OAuth 2.1 (RFC 8414/8628/7591/8707/9728/7009), and ETag dynamic catalog                  |
-| [`packages/cli`](packages/cli) (`@ai-kit/cli`)    | Thin agent-native CLI adapter (`auth`, `tools`, `describe`, `mcp`, arbitrary-depth routing, JSON envelopes, deterministic exit codes)                                  |
-| [`packages/mcp`](packages/mcp) (`@ai-kit/mcp`)    | Local `stdio` MCP and multi-tenant Remote Streamable HTTP MCP (`Bun.serve`), Adaptive Direct / Meta-Tool modes (`<= 25` direct + `list_changed`, `> 25` 3 meta-tools)  |
-| [`examples/`](examples)                           | [Service integrations](examples/services-cli/README.md), `full-e2e-demo`, `static-cli`, `gateway-cli`, `remote-mcp-server` and [`ops-cli`](examples/ops-cli/README.md) |
-| [`skills/`](skills)                               | Two standalone Markdown guides: `ai-kit-cli` (agent usage) and `ai-kit-builder` (SDK authoring)                                                                        |
+| Package                                                          | Role                                                                                                                                                                   |
+| ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`toolkit/src/core`](toolkit/src/core) (`@myriosx/toolkit/core`) | Stateless tool runtime, Zod/JSON Schema validation, WritePolicy, HTTP client, OAuth 2.1 (RFC 8414/8628/7591/8707/9728/7009), and ETag dynamic catalog                  |
+| [`toolkit/src/cli`](toolkit/src/cli) (`@myriosx/toolkit/cli`)    | Thin agent-native CLI adapter (`auth`, `tools`, `describe`, `mcp`, arbitrary-depth routing, JSON envelopes, deterministic exit codes)                                  |
+| [`toolkit/src/mcp`](toolkit/src/mcp) (`@myriosx/toolkit/mcp`)    | Local `stdio` MCP and multi-tenant Remote Streamable HTTP MCP (`Bun.serve`), Adaptive Direct / Meta-Tool modes (`<= 25` direct + `list_changed`, `> 25` 3 meta-tools)  |
+| [`examples/`](examples)                                          | [Service integrations](examples/services-cli/README.md), `full-e2e-demo`, `static-cli`, `gateway-cli`, `remote-mcp-server` and [`ops-cli`](examples/ops-cli/README.md) |
+| [`skills/`](skills)                                              | Two standalone Markdown guides: `ai-kit-cli` (agent usage) and `ai-kit-builder` (SDK authoring)                                                                        |
 
 ## Development
 
@@ -156,19 +158,17 @@ bun run verify   # Run the workspace checks
 
 ## Release the SDK to npm
 
-Use Bun, Node.js and npm from the repository root. The three private workspaces point at TypeScript source for development. Release packages are built separately under `dist/npm/` with ESM, declarations, package READMEs and exact internal dependencies.
+Use Bun, Node.js and npm from the repository root. [toolkit/package.json](toolkit/package.json) defines the SDK version, dependencies and public entries. The source workspace is private. The release script compiles it to one public ESM package with TypeScript declarations, a README and the [MIT license](LICENSE).
 
 ```bash
-bun run pack:npm     # Build local .tgz archives
-bun run verify:npm   # Also install them in a fresh project and run a typed consumer
-bun run release:npm  # Run workspace checks, verify the archives and rehearse publication
+bun run pack:npm     # Build a single .tgz under dist/npm
+bun run verify:npm   # Install it in a temporary project and run a typed consumer
+bun run release:npm  # Run workspace checks and rehearse publication
 ```
 
-Each command includes the packaging step. The rehearsal uses `npm publish --dry-run --offline`. Installing third-party dependencies may require network access. Node.js and Bun both run the local CLI example. File locking, browser login and standalone builds require Bun.
+The rehearsal uses `npm publish --dry-run --offline`. Installing dependencies may require network access. The consumer imports all public entries on Node and Bun. File locking, browser login and standalone builds require Bun.
 
-All three SDK packages include the [MIT license](LICENSE). Before a public release, review the package versions, sign in with `npm login`, check `npm whoami` and confirm write access to `@ai-kit`.
-
-Only `bun run release:npm --publish` uploads to npm. It checks every version first, then publishes `@ai-kit/core`, `@ai-kit/mcp` and `@ai-kit/cli` in dependency order. If interrupted, rerun with the same sources and toolchain. Identical versions are skipped. Changed contents require a new version, including any dependent packages whose manifests changed.
+Before uploading, sign in with `npm login` and verify that `npm whoami` identifies a publisher for `@myriosx`. Run `bun run release:npm --publish` to publish `@myriosx/toolkit`. A retry skips a version with identical contents. If the published archive differs, increment the version before retrying.
 
 ## Package a CLI
 

@@ -4,11 +4,11 @@
  * 1. Local OAuth 2.1 Authorization Server + Dynamic Tool Gateway (default http://127.0.0.1:8787)
  * 2. Multi-tenant Remote Streamable HTTP MCP Server using local ES256 JWKS verification (default http://127.0.0.1:3000/mcp)
  */
-import { createJwksBearerVerifier } from "@ai-kit/core/auth-bearer";
-import { createHttpCatalog } from "@ai-kit/core/catalog";
-import { createRuntime } from "@ai-kit/core/runtime";
-import { createLruCacheStore } from "@ai-kit/core/store";
-import { createHttpMcpHandler, type HttpMcpController } from "@ai-kit/mcp";
+import { createJwksBearerVerifier } from "@myriosx/toolkit/core/auth-bearer";
+import { createHttpCatalog } from "@myriosx/toolkit/core/catalog";
+import { createRuntime } from "@myriosx/toolkit/core/runtime";
+import { createLruCacheStore } from "@myriosx/toolkit/core/store";
+import { createHttpMcpHandler, type HttpMcpController } from "@myriosx/toolkit/mcp";
 import { startMockGateway } from "./mock-gateway.js";
 
 const gatewayPort = Number(process.env.GATEWAY_PORT ?? "8787");

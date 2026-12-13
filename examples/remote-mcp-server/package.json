@@ -1,9 +1,8 @@
 {
-  "name": "@ai-kit/example-remote-mcp",
+  "name": "toolkit-example-remote-mcp",
   "private": true,
   "type": "module",
   "dependencies": {
-    "@ai-kit/core": "workspace:*",
-    "@ai-kit/mcp": "workspace:*"
+    "@myriosx/toolkit": "workspace:*"
   }
 }

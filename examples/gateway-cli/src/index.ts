@@ -4,7 +4,7 @@
  * Connects to any OAuth 2.1 + dynamic tool catalog gateway configured via environment variables,
  * while merging offline-safe local tools into the same catalog.
  */
-import { createGatewayCli, defineTool } from "@ai-kit/cli";
+import { createGatewayCli, defineTool } from "@myriosx/toolkit/cli";
 
 const appName = process.env.AI_KIT_APP_NAME ?? "company-cli";
 const gatewayUrl = process.env.AI_KIT_GATEWAY_URL ?? "http://127.0.0.1:8787";

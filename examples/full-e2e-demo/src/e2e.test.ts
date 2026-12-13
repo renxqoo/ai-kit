@@ -6,7 +6,7 @@ import { createDemoCli } from "./cli.js";
 import { runFullE2eDemo } from "./demo.js";
 import { startMockGateway } from "./mock-gateway.js";
 
-describe("@ai-kit/example-full-e2e-demo", () => {
+describe("toolkit-example-full-e2e-demo", () => {
   it("runs complete OAuth 2.1 login, dynamic tool listing, content fetching, 401 refresh, hot tool toggle, Remote HTTP MCP, and logout end-to-end", async () => {
     await expect(runFullE2eDemo({ silent: true })).resolves.toBeUndefined();
   });

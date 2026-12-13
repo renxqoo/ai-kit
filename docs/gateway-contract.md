@@ -1,6 +1,6 @@
 # Gateway & OAuth 2.1 Contract Specification
 
-This document defines the HTTP and OAuth 2.1 contract expected by `@ai-kit/core` (`createHttpCatalog`, `createGatewayInvoker`, `createOAuth21Manager`) and `@ai-kit/mcp` (`createHttpMcpHandler`). Any gateway implementing these endpoints automatically works across CLI, Local MCP, and Remote HTTP MCP.
+This document defines the HTTP and OAuth 2.1 contract expected by `@myriosx/toolkit/core` (`createHttpCatalog`, `createGatewayInvoker`, `createOAuth21Manager`) and `@myriosx/toolkit/mcp` (`createHttpMcpHandler`). Any gateway implementing these endpoints automatically works across CLI, Local MCP, and Remote HTTP MCP.
 
 ## 1. OAuth 2.1 Endpoints (Latest Standards)
 

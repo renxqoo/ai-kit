@@ -1,5 +1,5 @@
 {
-  "name": "@ai-kit/example-full-e2e-demo",
+  "name": "toolkit-example-full-e2e-demo",
   "private": true,
   "type": "module",
   "scripts": {
@@ -8,8 +8,6 @@
     "cli": "bun src/cli.ts"
   },
   "dependencies": {
-    "@ai-kit/cli": "workspace:*",
-    "@ai-kit/core": "workspace:*",
-    "@ai-kit/mcp": "workspace:*"
+    "@myriosx/toolkit": "workspace:*"
   }
 }
