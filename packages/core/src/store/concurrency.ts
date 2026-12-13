@@ -19,7 +19,7 @@ export function sleepAbortable(
     return Promise.reject(makeCancelledError(cancelMessage, signal.reason));
   }
   if (ms <= 0) return Promise.resolve();
-  if (!signal) return Bun.sleep(ms);
+  if (!signal) return new Promise((resolve) => setTimeout(resolve, ms));
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       signal.removeEventListener("abort", onAbort);

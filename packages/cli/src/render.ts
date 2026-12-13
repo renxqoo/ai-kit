@@ -1,3 +1,4 @@
+import { dirname } from "node:path";
 import { serializeError, type AiKitError } from "@ai-kit/core/errors";
 import {
   hasControlChars,
@@ -31,6 +32,9 @@ export function renderHumanError(
   input?: Record<string, unknown>,
 ): string {
   const lines = [`Error [${error.category}/${error.subtype}]: ${error.message}`];
+  if (typeof error.details?.taskId === "string") {
+    lines.push("Task ID " + JSON.stringify(error.details.taskId));
+  }
   if (error.subtype === "missing_client_id" && hasAuth) {
     lines.push(
       "Configure an OAuth client ID or run `" +
@@ -80,6 +84,21 @@ function quote(value: string): string {
   return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
+export function renderInstallation(
+  name: string,
+  result: { version: string; status: string; path: string; onPath: boolean },
+  hasAuth: boolean,
+): string {
+  const lines = [`${name} ${result.version} ${result.status} at ${result.path}`];
+  if (!result.onPath) {
+    const dir = dirname(result.path);
+    if (process.platform === "win32") lines.push(`Add ${dir} to PATH to run ${name} by name.`);
+    else lines.push(`For this terminal, run: export PATH=${quote(dir)}:"$PATH"`);
+  }
+  lines.push(`Next: ${name} ${hasAuth && result.status === "installed" ? "auth login" : "--help"}`);
+  return lines.join("\n") + "\n";
+}
+
 export function renderPage(
   tool: ToolDescriptor,
   meta: ToolMeta,
@@ -125,6 +144,7 @@ export function renderHumanData(data: StructuredData): string {
 export interface AppHelpOptions {
   hasAuth: boolean;
   hasMcp: boolean;
+  standalone?: boolean;
   tools?: readonly ToolDescriptor[];
   toolsStatus?: "loaded" | "unauthenticated" | "unavailable";
   maxHelpTools?: number;
@@ -152,7 +172,10 @@ export function renderAppHelp(
     lines.push("  auth login|status|logout|register  Manage OAuth 2.1 authentication");
   }
   if (options.hasMcp) {
-    lines.push("  mcp                                Start a local stdio MCP server");
+    lines.push(
+      "  mcp                                Start a local stdio MCP server",
+      "  mcp config                         Print client settings for this executable",
+    );
   }
 
   const tools = options.tools ?? [];
@@ -197,10 +220,14 @@ export function renderAppHelp(
     "  -h, --help                         Show help",
     "  -v, --version                      Show version",
   );
+  if (options.standalone)
+    lines.push(
+      "  --install [--dir <path>]           Install or update this executable (default ~/.local/bin)",
+    );
   if (tools.length > 0) {
     lines.push(
       "",
-      `Run \`${name} <tool> --help\` for parameters, or \`${name} <group> --help\` for group commands.`,
+      `Run \`${name} ${toolCommand(tools[0]!.name)} --help\` for parameters, or \`${name} <group> --help\` for group commands.`,
     );
   }
   return `${lines.join("\n")}\n`;

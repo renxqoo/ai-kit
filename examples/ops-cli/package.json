@@ -1,0 +1,10 @@
+{
+  "name": "@ai-kit/example-ops-cli",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@ai-kit/cli": "workspace:*",
+    "@ai-kit/core": "workspace:*",
+    "zod": "^4.0.0"
+  }
+}

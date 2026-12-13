@@ -13,6 +13,6 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["packages/*/src/**/*.ts", "examples/*/src/**/*.ts"],
+  "include": ["scripts/*.ts", "packages/*/src/**/*.ts", "examples/*/src/**/*.ts"],
   "exclude": ["node_modules", "dist"]
 }

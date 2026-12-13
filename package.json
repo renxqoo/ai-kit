@@ -7,12 +7,26 @@
     "examples/*"
   ],
   "scripts": {
+    "package:cli": "bun scripts/package-cli.ts",
+    "cli": "bun examples/full-e2e-demo/src/cli.ts",
+    "server": "bun examples/full-e2e-demo/src/server.ts",
     "demo": "bun examples/full-e2e-demo/src/demo.ts",
+    "ops": "bun examples/ops-cli/src/index.ts",
+    "services": "bun examples/services-cli/src/index.ts",
     "verify": "bun check && bun lint && bun fmt --check && bun test",
-    "fmt:check": "bun fmt --check"
+    "fmt:check": "bun fmt --check",
+    "pack:npm": "bun scripts/npm.ts pack",
+    "verify:npm": "bun scripts/npm.ts verify",
+    "release:npm": "bun run verify && bun scripts/npm.ts release"
   },
   "devDependencies": {
     "@types/bun": "latest",
+    "typescript": "6.0.3",
     "zod": "^4.0.0"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/renxqoo/ai-kit.git"
   }
 }

@@ -1,7 +1,7 @@
 import type { OAuth21Manager, OAuth21ManagerOptions } from "@ai-kit/core/auth";
 import type { TransactionalStore } from "@ai-kit/core/store";
 import type { AnyLocalTool } from "@ai-kit/core/tool-contract";
-import type { ToolRuntime } from "@ai-kit/core/runtime";
+import type { ToolRuntime, RuntimePlugin, RemoteInvoker } from "@ai-kit/core/runtime";
 
 export interface CliIo {
   stdout: { write(chunk: string): unknown; isTTY?: boolean };
@@ -40,11 +40,14 @@ export interface CreateCliOptions extends CliSettings {
 }
 
 export interface LocalCliOptions extends CliSettings {
+  plugins?: readonly RuntimePlugin[];
   tools: readonly AnyLocalTool[];
   runtime?: never;
 }
 
 export interface GatewayCliOptions extends Omit<CliSettings, "authManager"> {
+  plugins?: readonly RuntimePlugin[];
+  invoker?: RemoteInvoker;
   gateway: string;
   tools?: readonly AnyLocalTool[];
   /** Defaults to the gateway for both issuer and resource. */

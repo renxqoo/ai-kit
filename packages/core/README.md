@@ -1,0 +1,29 @@
+# @ai-kit/core
+
+Define typed tools and execute them through a shared local or gateway runtime.
+
+```sh
+bun add @ai-kit/core zod
+```
+
+```ts
+import { createRuntime, defineTool } from "@ai-kit/core";
+import { z } from "zod";
+
+const greet = defineTool({
+  name: "hello.greet",
+  input: z.object({ name: z.string() }),
+  run: (_, { name }) => ({ data: { greeting: `Hello, ${name}!` } }),
+});
+const runtime = createRuntime({ tools: [greet] });
+const result = await runtime.invoke({ tool: "hello.greet", input: { name: "Ada" } });
+console.log(result.ok ? result.data : result.error.message);
+```
+
+Use Bun for the full SDK, including local file locking and the OAuth loopback listener. The package ships ESM and TypeScript declarations. For stateless servers, import the `/runtime`, `/catalog`, `/store`, `/tool-contract` and `/auth-bearer` subpaths as needed.
+
+For provider-specific business results, use `resolveOutcome`. For background work, spread `...defineTask({ name, input, start, status, cancel })` into the runtime's tool list. Omit `cancel` for providers without cancellation. A start result can be queued. Use the wait tool for the completed result.
+
+See [results, tasks and repeated writes](https://github.com/renxqoo/ai-kit/blob/main/docs/operations.md) and the [gateway contract](https://github.com/renxqoo/ai-kit/blob/main/docs/gateway-contract.md).
+
+To bind an existing SDK or RPC client, import `defineService` from `@ai-kit/core/tool-contract`. Declare the operations, their JSON object schemas and policies, then pass one `invoke(operation, input, ctx)` function. The [service guide](https://github.com/renxqoo/ai-kit/blob/main/docs/operations.md) shows how to share these tools across CLI and MCP.

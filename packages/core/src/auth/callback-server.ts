@@ -1,5 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
-import { AuthenticationError, NetworkError } from "../errors/index.js";
+import { AuthenticationError, InternalError, NetworkError } from "../errors/index.js";
 
 export interface LoopbackCallbackOptions {
   expectedState: string;
@@ -26,6 +26,12 @@ export interface LoopbackCallbackHandle {
 export function startLoopbackCallbackServer(
   options: LoopbackCallbackOptions,
 ): LoopbackCallbackHandle {
+  if (typeof Bun === "undefined") {
+    throw new InternalError({
+      subtype: "bun_required",
+      message: "Browser login requires Bun to listen for the OAuth callback.",
+    });
+  }
   const callbackPath = options.callbackPath ?? "/callback";
   const timeoutMs = options.timeoutMs ?? 180_000;
   const expectedBuf = Buffer.from(options.expectedState, "utf8");

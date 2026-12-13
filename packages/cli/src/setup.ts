@@ -18,6 +18,7 @@ export function createCli(options: CreateCliOptions | LocalCliOptions): Configur
     options.runtime ??
     createRuntime({
       tools: options.tools,
+      plugins: options.plugins,
       auth: options.authManager?.resolver,
     });
   const autoStdio = options.mcp ?? !options.runtime;
@@ -41,6 +42,8 @@ export function createGatewayCli(options: GatewayCliOptions): GatewayCli {
     fetch,
     oauth,
     tools,
+    plugins,
+    invoker,
     stateDir,
     store: customStore,
     ttlMs,
@@ -63,6 +66,8 @@ export function createGatewayCli(options: GatewayCliOptions): GatewayCli {
   });
   const runtime = createRuntime({
     catalog: createHttpCatalog({ baseUrl: gateway, cache: store, ttlMs, fetch }),
+    plugins,
+    invoker,
     auth: authManager.resolver,
     tools,
   });

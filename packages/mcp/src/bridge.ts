@@ -7,6 +7,7 @@ import {
   isPlainRecord,
   schemasAtValue,
   type JsonSchema,
+  type TaskProgress,
   type ToolDescriptor,
 } from "@ai-kit/core/tool-contract";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
@@ -97,6 +98,19 @@ export function createMcpServer(
         }
         const rawArgs = req.params.arguments ?? {};
         const auth = resolveAuth(extra.authInfo);
+        const progressToken = req.params._meta?.progressToken;
+        const onProgress =
+          progressToken === undefined
+            ? undefined
+            : ({ progress, state }: TaskProgress) => {
+                if (progress === undefined) return;
+                void extra
+                  .sendNotification({
+                    method: "notifications/progress",
+                    params: { progressToken, progress, total: 100, message: state },
+                  })
+                  .catch(() => {});
+              };
 
         const isMetaCall =
           requestedName === META_TOOL_SEARCH ||
@@ -111,6 +125,7 @@ export function createMcpServer(
             auth,
             channel,
             extra.signal,
+            onProgress,
             snapshot,
           );
 
@@ -154,6 +169,7 @@ export function createMcpServer(
             auth,
             channel,
             ...controls,
+            onProgress,
             signal: extra.signal,
           }),
         );
@@ -197,6 +213,7 @@ async function dispatchMetaCall(
   auth: AuthResolver | undefined,
   channel: "mcp-stdio" | "mcp-http",
   signal: AbortSignal | undefined,
+  onProgress?: (event: TaskProgress) => void,
   snapshot?: RoutedCatalog,
 ): Promise<CallToolResult> {
   const search = method === META_TOOL_SEARCH;
@@ -258,6 +275,7 @@ async function dispatchMetaCall(
       auth,
       channel,
       ...controls,
+      onProgress,
       signal,
     }),
   );
@@ -438,7 +456,7 @@ function descriptorToMcpTool(tool: ToolDescriptor, mcpName: string): McpTool {
       idempotentHint:
         tool.policy.mode === "read" ||
         (tool.policy.mode === "write" && tool.policy.idempotency === "required"),
-      openWorldHint: tool.source === "remote",
+      openWorldHint: tool.openWorld ?? tool.source === "remote",
     },
   };
 }

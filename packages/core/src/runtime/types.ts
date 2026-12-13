@@ -1,18 +1,21 @@
 import type { AuthResolver } from "../auth/types.js";
 import type { CatalogProvider } from "../catalog/types.js";
 import type { AiKitError } from "../errors/index.js";
-import type { ToolHttpClient, ToolHttpRequest } from "../http/types.js";
+import type { TaskProgress } from "../tool/outcome.js";
+import type { ToolHttpRequest } from "../http/types.js";
 import type {
   AnyLocalTool,
   AuthIdentity,
   InvocationChannel,
   StructuredData,
   ToolDescriptor,
+  ToolExecutionContext,
   ToolMeta,
   ToolOutput,
 } from "../tool/types.js";
 
 export interface InvokeRequest {
+  onProgress?: (event: TaskProgress) => void;
   tool: string;
   input?: Record<string, unknown>;
   /** Optional pre-resolved descriptor from a recent catalog lookup to avoid double-fetching. */
@@ -34,15 +37,8 @@ export type InvokeResult<T extends StructuredData = StructuredData> =
   | { ok: true; tool: string; data: T; meta?: ToolMeta }
   | { ok: false; tool: string; error: AiKitError };
 
-export interface RemoteInvokeContext {
-  readonly auth: AuthIdentity | null;
+export interface RemoteInvokeContext extends ToolExecutionContext {
   readonly catalogVersion?: string;
-  readonly channel: InvocationChannel;
-  readonly dryRun: boolean;
-  readonly idempotencyKey?: string;
-  readonly signal?: AbortSignal;
-  readonly traceId: string;
-  readonly http: ToolHttpClient;
 }
 
 export interface RemoteInvoker {
@@ -62,9 +58,25 @@ export interface InvokeHookEvent {
   readonly auth: AuthIdentity | null;
 }
 
-/** Minimal 4-hook extension contract covering auth/signing, tracing, and output shaping. */
+/** A terminal event omitting request/response bodies, credentials and free-form error messages. */
+export interface InvocationRecord {
+  readonly tool: string;
+  readonly channel: InvocationChannel;
+  readonly traceId: string;
+  readonly subject: string | null;
+  readonly dryRun: boolean;
+  readonly startedAt: string;
+  readonly durationMs: number;
+  readonly ok: boolean;
+  readonly error?: Pick<AiKitError, "category" | "subtype">;
+}
+
 export interface RuntimePlugin {
   readonly name: string;
+  /** Each observer runs independently with a 1000 ms default wait limit. */
+  settleTimeoutMs?: number;
+  /** Best-effort observation once per invocation, including validation and policy failures. */
+  onSettled?(record: InvocationRecord, signal: AbortSignal): Promise<void> | void;
   beforeInvoke?(event: InvokeHookEvent): Promise<void> | void;
   beforeHttp?(
     request: Readonly<ToolHttpRequest>,

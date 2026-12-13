@@ -1,5 +1,7 @@
 import type * as z from "zod";
 import type { HttpMethod, ToolHttpClient } from "../http/types.js";
+import type { ExecutionLimit } from "./deadline.js";
+import type { TaskProgress } from "./outcome.js";
 
 export type JsonSchema = Record<string, unknown>;
 
@@ -60,6 +62,8 @@ export interface ToolDescriptor {
   inputSchema: JsonSchema;
   policy: ToolPolicy;
   source: "remote" | "local";
+  /** Whether the handler may interact with external systems, independent of dispatch location. */
+  openWorld?: boolean;
   examples?: readonly Record<string, unknown>[];
   usageHint?: string;
   /** Optional CLI positional field names (for local tools). */
@@ -81,6 +85,7 @@ export interface AuthIdentity {
 }
 
 export interface ToolExecutionContext {
+  readonly onProgress?: (event: TaskProgress) => void;
   readonly http: ToolHttpClient;
   readonly auth: AuthIdentity | null;
   readonly channel: InvocationChannel;
@@ -101,6 +106,7 @@ export interface RegisteredLocalTool<
 > {
   readonly descriptor: ToolDescriptor;
   readonly schema?: z.ZodObject;
+  readonly executionLimit?: (input: Input) => ExecutionLimit;
   readonly run: LocalToolHandler<Input, Output>;
   readonly dryRunPreview?: LocalToolHandler<Input, StructuredData>;
 }

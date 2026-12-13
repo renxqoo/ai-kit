@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -37,6 +37,14 @@ export async function withSqliteLock<T>(
     throw makeCancelledError("Lock acquisition cancelled", signal.reason);
   }
 
+  // Stateless consumers must be able to import the SDK without loading Bun's native store.
+  if (typeof Bun === "undefined") {
+    throw new InternalError({
+      subtype: "bun_required",
+      message:
+        "File storage requires Bun. Use createMemoryStore() or provide a transactional store.",
+    });
+  }
   const deadline = performance.now() + timeoutMs;
   const makeTimeoutError = () =>
     new InternalError({
@@ -51,6 +59,7 @@ export async function withSqliteLock<T>(
   return intraProcessMutex.run(
     lockPath,
     async () => {
+      const { Database } = await import("bun:sqlite");
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       try {
         chmodSync(dir, 0o700);

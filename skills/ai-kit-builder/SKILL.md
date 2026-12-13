@@ -1,6 +1,6 @@
 ---
 name: ai-kit-builder
-description: Build agent-native CLI + Local MCP + Remote Streamable HTTP MCP tools using the @ai-kit/core, @ai-kit/cli, and @ai-kit/mcp Bun SDKs. Use when wrapping company HTTP APIs, connecting an OAuth 2.1 dynamic tool gateway, or adding typed local extension tools.
+description: Build agent-native CLI + Local MCP + Remote Streamable HTTP MCP tools using the @ai-kit/core, @ai-kit/cli, and @ai-kit/mcp Bun SDKs. Use when binding existing clients, RPC services or company HTTP APIs, connecting an OAuth 2.1 dynamic tool gateway, or adding typed local extension tools.
 ---
 
 # Building Tools with `ai-kit`
@@ -9,10 +9,11 @@ Deliver a clean, zero-hardcoding, Bun-native tool package that exposes one tool 
 
 ## Architecture Rules (Must Follow)
 
-1. **Strict layering**: keep all business logic inside `defineTool` handlers or gateway adapters (`@ai-kit/core`). Never write directly to `process.stdout` or mutate `process.exitCode` inside tool logic.
+1. **Strict layering**: keep business logic and provider-specific mappings inside the project’s handlers or service adapters. Never write directly to `process.stdout` or mutate `process.exitCode` inside tool logic.
 2. **Zero hardcoded tenant/company constants in reusable code**: pass `baseUrl`, `issuer`, `clientId`, `stateDir`, and `name`/`version` explicitly via config or entry-point env vars.
 3. **Choose the smallest mode that fits**:
-   - **Static SDK Mode**: pass local tools to `createCli({ name, tools })`. For custom HTTP settings or plugins, supply `runtime: createRuntime({ baseUrl, tools, plugins })`.
+   - **Existing client**: use `defineTool` for individual methods or `defineService({ namespace, operations, invoke })` for an explicit list of JSON Schema operations with read/write policies. Spread the returned tools into the list. Keep provider method names in the adapter. A gateway, OAuth and HTTP are optional. For a changing catalog, supply `catalog` and `invoker` to `createRuntime`.
+   - **Static SDK Mode**: pass local tools to `createCli({ name, tools, plugins })`. For custom HTTP settings, supply `runtime: createRuntime({ baseUrl, tools, plugins })`.
    - **Dynamic Gateway Mode**: connect to an OAuth 2.1 gateway exposing `GET /v1/tools` + `POST /v1/tools/:name/invoke` using `createGatewayCli({ name, gateway, oauth })` (local) or `createIntrospectionVerifier` (remote HTTP MCP).
    - **Hybrid Mode**: pass `tools` to `createGatewayCli`, or both `catalog` and `tools` to `createRuntime` so local-only commands coexist with dynamic remote tools.
 
@@ -47,7 +48,9 @@ export const cancelOrder = defineTool({
 });
 ```
 
-### 2. Wire OAuth 2.1 (RFC 8414 / 8628 / 7591 / 8707 / 9728)
+Map provider-specific response semantics explicitly with `resolveOutcome` or `createGatewayInvoker({ mapResponse })`. For asynchronous work, spread `...defineTask({ name, input, start, status, cancel })` into your tool list. Check permissions on each task ID. Only offer cancellation when supported. The wait tool reports the terminal result. Use `beforeInvoke` for access checks and `onSettled` for best-effort audit events. Scope any `runIdempotent` receipts to the principal and resource and enforce deduplication at the provider.
+
+### 2. When the service uses OAuth 2.1 (RFC 8414 / 8628 / 7591 / 8707 / 9728)
 
 - **CLI + Local stdio MCP**: use `createGatewayCli({ name, gateway, stateDir, oauth: { clientId, scopes } })` from `@ai-kit/cli`. Configure `oauth.issuer` if separate. The returned app exposes `runtime` and `authManager`. Keep the prior `stateDir` and `oauth.namespace` when migrating a known gateway.
 - **Remote Streamable HTTP MCP**: never use `createFileStore`! Use `createLruCacheStore()` for `createHttpCatalog`, pass `oauth: { resource, authorizationServers, verifyBearer }` into `createHttpMcpHandler`, and serve with `Bun.serve({ fetch: mcp.fetch })`.
@@ -71,10 +74,12 @@ bun fmt --check
 bun test
 ```
 
-For standalone CLI distribution, verify binary compilation:
+For native distribution in this repository, run `bun run package:cli ./src/index.ts` on each target platform. Check the archive checksum, unpack into a fresh directory and verify the installed copy with an isolated home directory.
 
 ```bash
-bun compile ./src/index.ts --outfile ./dist/<bin>
-./dist/<bin> --version
-./dist/<bin> tools --json
+./<bin> --install --dir "$HOME/bin"
+"$HOME/bin/<bin>" --version
+"$HOME/bin/<bin>" tools --json
+# When stdio is enabled
+"$HOME/bin/<bin>" mcp config
 ```

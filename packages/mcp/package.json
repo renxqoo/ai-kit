@@ -1,6 +1,7 @@
 {
   "name": "@ai-kit/mcp",
   "version": "0.1.0",
+  "private": true,
   "description": "Stdio and Streamable HTTP MCP adapters for @ai-kit/core",
   "type": "module",
   "exports": {
@@ -8,7 +9,8 @@
   },
   "dependencies": {
     "@ai-kit/core": "workspace:*",
-    "@modelcontextprotocol/sdk": "^1.26.0"
+    "@modelcontextprotocol/sdk": "^1.26.0",
+    "@types/node": "^22.0.0 || ^24.0.0 || ^26.0.0"
   },
   "devDependencies": {
     "zod": "^4.0.0"

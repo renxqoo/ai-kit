@@ -1,32 +1,28 @@
 import * as z from "zod";
+import type { ExecutionLimit } from "./deadline.js";
 import { InternalError } from "../errors/index.js";
-import { assertSafeIdempotencyHeader, assertValidToolName, deriveToolGroup } from "./contract.js";
+import { localDescriptor, type LocalToolFields } from "./local.js";
 import type {
   JsonSchema,
   LocalToolHandler,
   RegisteredLocalTool,
   StructuredData,
-  ToolDescriptor,
   ToolPolicy,
 } from "./types.js";
 
 export interface DefineToolOptions<
   Schema extends z.ZodObject | undefined = undefined,
   Output extends StructuredData = StructuredData,
-> {
-  name: string;
-  group?: string;
-  /** Defaults to the canonical name. */
-  description?: string;
+> extends LocalToolFields {
   input?: Schema;
   positionalArgs?: Schema extends z.ZodObject
     ? readonly Extract<keyof z.input<Schema>, string>[]
     : never;
   policy?: ToolPolicy;
-  examples?: readonly Record<string, unknown>[];
-  usageHint?: string;
-  /** Whether invoking this local tool requires authentication when a required AuthResolver is configured. Defaults to fail-closed (auth required); set `false` explicitly for offline/unauthenticated local tools. */
-  requireAuth?: boolean;
+  /** Bound the handler, including HTTP requests and credential refresh. */
+  executionLimit?: (
+    input: Schema extends z.ZodObject ? z.output<Schema> : Record<string, never>,
+  ) => ExecutionLimit;
   dryRunPreview?: LocalToolHandler<
     Schema extends z.ZodObject ? z.output<Schema> : Record<string, never>,
     StructuredData
@@ -64,7 +60,6 @@ export function defineTool<
   Schema extends z.ZodObject ? z.output<Schema> : Record<string, never>,
   Output
 > {
-  assertValidToolName(options.name);
   if (options.input !== undefined && !isZodObjectSchema(options.input)) {
     throw new InternalError({
       subtype: "invalid_schema",
@@ -72,44 +67,19 @@ export function defineTool<
     });
   }
 
-  const policy: ToolPolicy = options.policy ?? { mode: "read" };
-  if (policy.mode === "write" && policy.idempotencyHeader) {
-    assertSafeIdempotencyHeader(policy.idempotencyHeader);
-  }
-
   const inputSchema: JsonSchema = options.input
     ? (z.toJSONSchema(options.input, { io: "input" }) as JsonSchema)
     : EMPTY_OBJECT_SCHEMA;
 
-  if (options.positionalArgs?.length) {
-    const props = (inputSchema.properties ?? {}) as Record<string, unknown>;
-    for (const field of options.positionalArgs) {
-      if (!Object.hasOwn(props, field)) {
-        throw new InternalError({
-          subtype: "invalid_schema",
-          message: `defineTool(${options.name}): positional arg "${field}" does not exist in input schema`,
-        });
-      }
-    }
-  }
-
-  const group = deriveToolGroup(options.name, options.group);
-  const descriptor: ToolDescriptor = Object.freeze({
-    name: options.name,
-    ...(group ? { group } : {}),
-    description: options.description ?? options.name,
+  const descriptor = localDescriptor(options, {
     inputSchema,
-    policy,
-    source: "local" as const,
-    ...(options.examples ? { examples: options.examples } : {}),
-    ...(options.usageHint ? { usageHint: options.usageHint } : {}),
-    ...(options.positionalArgs ? { positionalArgs: [...options.positionalArgs] } : {}),
-    ...(options.requireAuth !== undefined ? { requireAuth: options.requireAuth } : {}),
+    policy: options.policy ?? { mode: "read" },
   });
 
   return {
     descriptor,
     schema: options.input,
+    executionLimit: options.executionLimit,
     run: options.run,
     dryRunPreview: options.dryRunPreview,
   };

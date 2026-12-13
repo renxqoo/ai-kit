@@ -27,10 +27,10 @@ const ALLOWED_HTTP_METHODS = new Set<HttpMethod>(["GET", "POST", "PUT", "PATCH",
 const MAX_DECODE_PASSES = 8;
 
 export function assertValidToolName(name: string): void {
-  if (!TOOL_NAME_PATTERN.test(name)) {
+  if (typeof name !== "string" || !TOOL_NAME_PATTERN.test(name)) {
     throw new InternalError({
       subtype: "invalid_tool_name",
-      message: `Invalid tool name "${name}": use lowercase dot-separated segments like "orders.list"`,
+      message: `Invalid tool name "${typeof name === "string" ? name : typeof name}": use lowercase dot-separated segments like "orders.list"`,
     });
   }
 }

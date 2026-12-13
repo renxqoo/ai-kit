@@ -511,3 +511,47 @@ it("an HTTP catalog supplies gateway defaults while explicit invocation settings
     ]);
   });
 });
+
+it("a custom catalog invoker can report progress for the same channels as a local handler", async () => {
+  const descriptor = {
+    name: "custom",
+    description: "Custom client",
+    policy: { mode: "read" },
+    inputSchema: { type: "object" },
+    source: "remote",
+  } as const;
+  const runtime = createRuntime({
+    catalog: {
+      async list() {
+        return { version: "1", fetchedAt: 1, tools: [descriptor] };
+      },
+      async get() {
+        return descriptor;
+      },
+      async search() {
+        return [descriptor];
+      },
+    },
+    invoker: {
+      async invoke(_tool, input, ctx) {
+        ctx.onProgress?.({ id: ctx.traceId, state: "running", progress: Number(input.percent) });
+        return { data: { channel: ctx.channel } };
+      },
+    },
+  });
+  await forAll({ runs: 12 }, async (rng, i) => {
+    const traceId = "trace-" + i;
+    const channel = rng.pick(["cli", "sdk", "mcp-stdio", "mcp-http"] as const);
+    const progress = rng.int(0, 100);
+    const seen: unknown[] = [];
+    const result = await runtime.invoke({
+      tool: "custom",
+      input: { percent: progress },
+      channel,
+      traceId,
+      onProgress: (e) => seen.push(e),
+    });
+    expect(result).toMatchObject({ ok: true, data: { channel } });
+    expect(seen).toEqual([{ id: traceId, state: "running", progress }]);
+  });
+});

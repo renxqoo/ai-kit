@@ -12,12 +12,12 @@ L4 Adapters (I/O boundary)
   └── @ai-kit/mcp   (StdioServerTransport + WebStandardStreamableHTTPServerTransport, Direct/Adaptive/Meta-Tool, RFC 9728)
 
 L3 Runtime & Domain Services (pure async, no process.stdout/exitCode/env globals)
-  ├── runtime/      (ToolEngine: catalog & invoke 401 refresh, WritePolicy, same-origin Bearer guard, 4 hooks)
+  ├── runtime/      (ToolEngine: catalog & invoke 401 refresh, WritePolicy, same-origin Bearer guard, invocation hooks)
   ├── catalog/      (HttpCatalog with generation-fenced ETag cache, local + remote merging, binding validation)
   └── auth/         (OAuth 2.1 RFC 8414/8628/7591/8707/9728/7009 client, local session manager, Introspection & JWKS verifiers)
 
 L2 Core Contracts & Transport
-  ├── tool/         (ToolDescriptor, defineTool(Zod), JSON Schema/Zod validation, safe redaction, search)
+  ├── tool/         (ToolDescriptor, defineService(JSON Schema), defineTool(Zod), JSON Schema/Zod validation, safe redaction, search)
   └── http/         (GatewayHttpClient: timeout, AbortSignal cancellation, bounded reads, redirect guard, error mapping)
 
 L1 Infrastructure Primitives (zero business/protocol knowledge)
@@ -32,6 +32,12 @@ L1 Infrastructure Primitives (zero business/protocol knowledge)
 3. **Strict OAuth 2.1 security**: RFC 8414 §3.3 issuer verification, HTTPS/loopback URL enforcement, RFC 8707 mandatory `aud` check when `expectedResource` is configured, unique principal subject requirement (no shared fallback string), constant-time loopback `state` validation, and same-origin Bearer token forwarding.
 4. **Adaptive MCP tool exposure**: `mode: "adaptive"` (default) exposes direct tools when `<= 25` tools are active for the account (with `notifications/tools/list_changed`), and automatically switches to 3 O(1)-context meta-tools (`search_tools`, `describe_tool`, `invoke_tool`) when `> 25`.
 5. **Write-safety & redaction**: `--dry-run` is rejected unless `policy.dryRun === true` and never executes non-GET REST mutations; sensitive JSON Pointer fields are redacted before validation so `plugin.onError` never observes raw secrets.
+
+## Service boundary
+
+[Service adapters](operations.md) translate project-specific operations into ordinary local tools. `defineService` compiles an explicit list of JSON Schema operations at registration. Its dispatcher receives the original operation metadata, validated input and execution context. An adapter can call any client. Each public descriptor contains only tool fields. Neither CLI nor MCP routes on provider metadata. `defineTool` and `defineTask` share the same descriptor builder. The `@ai-kit/core/tool-contract` entry supports JSON Schema bindings without loading the Zod compiler.
+
+A provider with a changing tool list implements `CatalogProvider` and `RemoteInvoker`. Local and remote execution share the same context for trace, channel, progress and cancellation. The remote invoker additionally receives the catalog version. Service names, provider status conventions and business workflows belong in the project.
 
 ## CLI setup and discovery
 

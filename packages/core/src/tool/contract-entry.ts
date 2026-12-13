@@ -1,5 +1,12 @@
 /** Pure zero-Zod tool contract, validation, redaction, and search helpers (safe for Remote MCP). */
 export * from "./types.js";
+export { defineService, type DefineServiceOptions, type ServiceOperation } from "./service.js";
+export {
+  resolveOutcome,
+  type ToolOutcome,
+  type TaskProgress,
+  type TaskSnapshot,
+} from "./outcome.js";
 export {
   assertSafeHeaderValue,
   assertSafeIdempotencyHeader,

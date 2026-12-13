@@ -1,6 +1,35 @@
 # ai-kit
 
-A lean, Bun-native SDK for exposing business APIs consistently across **CLI (+ usage Skill)**, **Local stdio MCP**, and **Remote Streamable HTTP MCP**, with latest **OAuth 2.1** authentication and **account-scoped dynamic tool catalogs**.
+Expose functions, existing clients and service APIs through **CLI**, **local stdio MCP** and **remote Streamable HTTP MCP**. Register operations once and share validation, execution policies and results across the three interfaces. HTTP gateways, dynamic catalogs and OAuth are optional.
+
+See [how to connect a service](docs/operations.md) or try the local library without a server.
+
+```sh
+bun install
+bun run services text hex "Hello"
+bun run services mcp config
+```
+
+## Install or update a CLI
+
+If your team gave you a release, choose the archive for your operating system and CPU. Unpack it in a temporary folder. For example, the offline demo on an Apple Silicon Mac runs with the following commands.
+
+```bash
+shasum -a 256 -c demo-cli-0.1.0-darwin-arm64.tar.gz.sha256
+tar -xzf demo-cli-0.1.0-darwin-arm64.tar.gz
+./demo-cli --install
+```
+
+The installer defaults to `~/.local/bin`. If you see a PATH hint, run the printed command in your terminal. You can also use the full path directly. The standalone program runs without Bun or Node.js.
+
+```bash
+~/.local/bin/demo-cli hello greet Alice
+~/.local/bin/demo-cli mcp config
+```
+
+To update, unpack the new archive separately and run its `--install` command again. Use the same `--dir <path>` if you chose a custom directory. The installer uses the file you selected, including older versions. It preserves the login store, skips identical builds and refuses to replace an unrelated or modified executable. It never edits your shell profile.
+
+Run `mcp config` **from the installed copy** to print an importable `mcpServers` object with an absolute path. Merge that entry into your MCP client settings. The output contains no account credentials. For a gateway CLI, log in using the same OS account as the client. If your gateway depends on environment settings, provide them in the client as well.
 
 ## Try it locally
 
@@ -11,12 +40,49 @@ bun install
 bun run demo
 ```
 
+To explore the local gateway interactively, start `bun run server` in one terminal. In another terminal at the repository root, run the following commands.
+
+```bash
+bun run cli auth login
+bun run cli tools
+bun run cli orders list --status paid --all
+bun run cli mcp config
+```
+
 For a single command without a server or account, try the [static example](examples/static-cli/src/index.ts).
 
 ```bash
 bun examples/static-cli/src/index.ts hello greet Alice --excited false
 bun examples/static-cli/src/index.ts notes create --help
 bun examples/static-cli/src/index.ts notes create --title Weekend --body "Visit the park" --dry-run
+```
+
+## Connect a service
+
+Use `defineTool` for typed functions, `defineService` for a set of existing JSON Schema operations, or `defineTask` for background jobs. Combine the returned tools in a single app. For changing catalogs, supply a custom catalog and invoker. [See the integration guide](docs/operations.md).
+
+The [service integration example](examples/services-cli/README.md) calls a local library and uses fixtures for CMS publication, an image request, a video task and a SaaS export. Each integration owns its response format. The shared SDK supplies [explicit results, polling, cancellation, write receipts and audit hooks](docs/operations.md).
+
+```bash
+bun run services articles publish approved --dry-run
+bun run services images generate "a blue kite" --yes --idempotency-key image-1
+bun run services videos start "a blue kite" --yes
+bun run services videos wait <id>
+```
+
+Replace `<id>` with the ID from the start command. Submitting a job and waiting for its output are separate operations.
+
+## Try a deployment CLI
+
+The [operations example](examples/ops-cli/README.md) simulates staging and production locally. Preview a release, apply it, then inspect the rollback target. To exercise automatic recovery, follow the example's failed health check.
+
+```bash
+bun run ops release list
+bun run ops deploy v1.2.0 --env staging --dry-run
+bun run ops deploy v1.2.0 --env staging --yes
+bun run ops status
+bun run ops rollback --env staging --dry-run
+bun run ops rollback --env staging --yes
 ```
 
 ## Build a CLI
@@ -60,6 +126,7 @@ Both shortcuts expose `app.runtime`, use version `0.0.0` when omitted, and load 
 | Find commands and inspect their parameters in one request | `company tools orders --verbose --json`            |
 | Check valid choices, defaults and examples                | `company orders list --help`                       |
 | Collect up to 5 pages with the same filters               | `company orders list --status paid --all=5 --json` |
+| Print local MCP client settings                           | `company mcp config`                               |
 | Start local MCP using the CLI session                     | `company mcp`                                      |
 
 Use a positional argument or its named flag once. Array flags can repeat. Booleans accept `--excited`, `--excited false`, `--excited=false` and `--no-excited` when available. Use `--` before a literal positional value such as `false` after a boolean flag. A separated `--dry-run false` is rejected to prevent accidental execution. Review previews before explicitly confirming writes.
@@ -68,15 +135,15 @@ For read tools that declare a string `nextToken` and return paginated arrays, `-
 
 ## Workspace Packages
 
-| Package                                           | Role                                                                                                                                                                  |
-| ------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`packages/core`](packages/core) (`@ai-kit/core`) | Stateless tool runtime, Zod/JSON Schema validation, WritePolicy, HTTP client, OAuth 2.1 (RFC 8414/8628/7591/8707/9728/7009), and ETag dynamic catalog                 |
-| [`packages/cli`](packages/cli) (`@ai-kit/cli`)    | Thin agent-native CLI adapter (`auth`, `tools`, `describe`, `mcp`, arbitrary-depth routing, JSON envelopes, deterministic exit codes)                                 |
-| [`packages/mcp`](packages/mcp) (`@ai-kit/mcp`)    | Local `stdio` MCP and multi-tenant Remote Streamable HTTP MCP (`Bun.serve`), Adaptive Direct / Meta-Tool modes (`<= 25` direct + `list_changed`, `> 25` 3 meta-tools) |
-| [`examples/`](examples)                           | Four runnable zero-hardcoding examples: `full-e2e-demo` (self-contained OAuth 2.1 + Gateway + CLI + Remote MCP), `static-cli`, `gateway-cli`, `remote-mcp-server`     |
-| [`skills/`](skills)                               | Two standalone Markdown guides: `ai-kit-cli` (agent usage) and `ai-kit-builder` (SDK authoring)                                                                       |
+| Package                                           | Role                                                                                                                                                                   |
+| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`packages/core`](packages/core) (`@ai-kit/core`) | Stateless tool runtime, Zod/JSON Schema validation, WritePolicy, HTTP client, OAuth 2.1 (RFC 8414/8628/7591/8707/9728/7009), and ETag dynamic catalog                  |
+| [`packages/cli`](packages/cli) (`@ai-kit/cli`)    | Thin agent-native CLI adapter (`auth`, `tools`, `describe`, `mcp`, arbitrary-depth routing, JSON envelopes, deterministic exit codes)                                  |
+| [`packages/mcp`](packages/mcp) (`@ai-kit/mcp`)    | Local `stdio` MCP and multi-tenant Remote Streamable HTTP MCP (`Bun.serve`), Adaptive Direct / Meta-Tool modes (`<= 25` direct + `list_changed`, `> 25` 3 meta-tools)  |
+| [`examples/`](examples)                           | [Service integrations](examples/services-cli/README.md), `full-e2e-demo`, `static-cli`, `gateway-cli`, `remote-mcp-server` and [`ops-cli`](examples/ops-cli/README.md) |
+| [`skills/`](skills)                               | Two standalone Markdown guides: `ai-kit-cli` (agent usage) and `ai-kit-builder` (SDK authoring)                                                                        |
 
-## Development (Pure Bun Toolchain)
+## Development
 
 ```bash
 bun install
@@ -84,15 +151,40 @@ bun check        # TypeScript typecheck
 bun lint         # Lint
 bun fmt --check  # Format check
 bun test         # Unit & integration tests
-bun run verify   # Run all checks
+bun run verify   # Run the workspace checks
 ```
 
-Compile a standalone native CLI binary:
+## Release the SDK to npm
+
+Use Bun, Node.js and npm from the repository root. The three private workspaces point at TypeScript source for development. Release packages are built separately under `dist/npm/` with ESM, declarations, package READMEs and exact internal dependencies.
 
 ```bash
-bun compile examples/static-cli/src/index.ts --outfile ./dist/demo-cli
-./dist/demo-cli tools --json
-./dist/demo-cli hello greet Alice --excited --json
+bun run pack:npm     # Build local .tgz archives
+bun run verify:npm   # Also install them in a fresh project and run a typed consumer
+bun run release:npm  # Run workspace checks, verify the archives and rehearse publication
 ```
+
+Each command includes the packaging step. The rehearsal uses `npm publish --dry-run --offline`. Installing third-party dependencies may require network access. Node.js and Bun both run the local CLI example. File locking, browser login and standalone builds require Bun.
+
+All three SDK packages include the [MIT license](LICENSE). Before a public release, review the package versions, sign in with `npm login`, check `npm whoami` and confirm write access to `@ai-kit`.
+
+Only `bun run release:npm --publish` uploads to npm. It checks every version first, then publishes `@ai-kit/core`, `@ai-kit/mcp` and `@ai-kit/cli` in dependency order. If interrupted, rerun with the same sources and toolchain. Identical versions are skipped. Changed contents require a new version, including any dependent packages whose manifests changed.
+
+## Package a CLI
+
+Run the packaging script on each target OS and CPU with Bun and `tar` installed. It compiles the given entry, runs the resulting CLI with `--version`, and creates a `.tar.gz` and a companion `.sha256` under `dist/`. Pass `--outdir <path>` to change the destination.
+
+```bash
+# Offline demo
+bun run package:cli
+
+# Interactive demo CLI, backed by bun run server
+bun run package:cli examples/full-e2e-demo/src/cli.ts
+
+# Your own createCli or createGatewayCli entry
+bun run package:cli src/index.ts
+```
+
+Use an application name made of ASCII letters, numbers, dots, underscores and hyphens, starting with a letter or number. Set `version` in your entry. The resulting executable ignores working-directory `.env` and `bunfig.toml` files. The script creates local artifacts only. Signing, notarization and publishing are separate release steps.
 
 See [docs/architecture.md](docs/architecture.md) and [docs/gateway-contract.md](docs/gateway-contract.md) for architecture boundaries and gateway protocol details.

@@ -1,6 +1,7 @@
 {
   "name": "@ai-kit/core",
   "version": "0.1.0",
+  "private": true,
   "description": "Transport-agnostic tool runtime, OAuth 2.1 client/verifier, and dynamic catalog for AI agents",
   "type": "module",
   "exports": {

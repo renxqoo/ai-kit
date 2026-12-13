@@ -1,6 +1,7 @@
 {
   "name": "@ai-kit/cli",
   "version": "0.1.0",
+  "private": true,
   "description": "Agent-native CLI adapter for @ai-kit/core",
   "type": "module",
   "exports": {

@@ -1,3 +1,4 @@
+import { createReadStream } from "node:fs";
 import { handleAuth } from "./auth.js";
 import { selectFromCatalog } from "@ai-kit/core/catalog";
 import {
@@ -20,6 +21,7 @@ import {
   parseToolArguments,
   toolCommand,
 } from "./argv.js";
+import { installCommand, standalone } from "./install.js";
 import { invokeCli } from "./pagination.js";
 import { suggestCommand } from "./suggest.js";
 import {
@@ -27,6 +29,7 @@ import {
   renderGroupHelp,
   renderHumanData,
   renderHumanError,
+  renderInstallation,
   renderPage,
   renderJsonError,
   renderJsonSuccess,
@@ -38,35 +41,22 @@ const MAX_STDIN_BYTES = 1024 * 1024;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 
 async function readBoundedStdin(): Promise<string> {
-  const reader = Bun.stdin.stream().getReader();
-  const chunks: Uint8Array[] = [];
+  // Bun.stdin.stream() restarts redirected regular files at offset zero.
+  // Read descriptor 0 directly so the parent and child share a cursor.
+  const chunks: Buffer[] = [];
   let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value) continue;
-      total += value.byteLength;
-      if (total > MAX_STDIN_BYTES) {
-        await reader.cancel().catch(() => {});
-        throw new ValidationError({
-          subtype: "payload_too_large",
-          message: `JSON payload exceeds ${MAX_STDIN_BYTES} bytes`,
-          details: { param: "input" },
-        });
-      }
-      chunks.push(value);
+  for await (const chunk of createReadStream("", { fd: 0, autoClose: false })) {
+    total += chunk.length;
+    if (total > MAX_STDIN_BYTES) {
+      throw new ValidationError({
+        subtype: "payload_too_large",
+        message: `JSON payload exceeds ${MAX_STDIN_BYTES} bytes`,
+        details: { param: "input" },
+      });
     }
-  } finally {
-    reader.releaseLock();
+    chunks.push(chunk);
   }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder("utf-8").decode(merged);
+  return Buffer.concat(chunks, total).toString("utf8");
 }
 
 function defaultCliIo(): CliIo {
@@ -167,7 +157,7 @@ export function createCliApp(
             message: "--tool requires a canonical tool name",
           });
         }
-      } else if (global.rest[0]?.startsWith("-")) {
+      } else if (global.rest[0]?.startsWith("-") && global.rest[0] !== "--install") {
         throw new ValidationError({
           subtype: "unknown_argument",
           message: `Unknown flag ${global.rest[0]}`,
@@ -181,12 +171,27 @@ export function createCliApp(
         return 0;
       }
 
+      if (global.rest[0] === "--install") {
+        if (global.help || global.rest.includes("--help") || global.rest.includes("-h")) {
+          io.stdout.write(
+            `Usage: ${options.name} --install [--dir <path>]\nInstall or update this standalone CLI in ~/.local/bin or the chosen directory.\n`,
+          );
+          return 0;
+        }
+        const result = await installCommand(options.name, global.rest.slice(1), signal);
+        const data = { ...result, version: options.version };
+        if (!human) return writeSuccess(io, false, options.name + ".install", data);
+        io.stdout.write(renderInstallation(options.name, data, Boolean(options.authManager)));
+        return 0;
+      }
+
       if (global.help || global.rest.length === 0) {
         const helpCatalog = await loadToolsForHelp(signal);
         io.stdout.write(
           renderAppHelp(options.name, options.version, options.description, {
             hasAuth: Boolean(options.authManager),
             hasMcp: Boolean(options.startStdioMcp),
+            standalone,
             tools: helpCatalog.tools,
             toolsStatus: helpCatalog.status,
             maxHelpTools: options.maxHelpTools,
@@ -205,16 +210,30 @@ export function createCliApp(
 
       if (first === "mcp") {
         if (rest.includes("-h") || rest.includes("--help")) {
-          io.stdout.write(`Usage: ${options.name} mcp\nStart a local stdio MCP server.\n`);
+          io.stdout.write(
+            `Usage: ${options.name} mcp [config]\nStart a local stdio MCP server, or print client settings with mcp config.\n`,
+          );
           return 0;
         }
-        assertNoExtraArgs(rest, `${options.name} mcp`);
+
         if (!options.startStdioMcp) {
           throw new ValidationError({
             subtype: "mcp_not_enabled",
             message: `Local stdio MCP is not enabled for "${options.name}"`,
           });
         }
+        if (rest[0] === "config") {
+          assertNoExtraArgs(rest.slice(1), `${options.name} mcp config`);
+          const args = standalone
+            ? ["mcp"]
+            : [typeof Bun === "undefined" ? process.argv[1] : Bun.main, "mcp"];
+          const data = { mcpServers: { [options.name]: { command: process.execPath, args } } };
+          if (global.format === "json")
+            return writeSuccess(io, false, options.name + ".mcp.config", data);
+          io.stdout.write(JSON.stringify(data, null, 2) + "\n");
+          return 0;
+        }
+        assertNoExtraArgs(rest, `${options.name} mcp`);
         await options.startStdioMcp(signal);
         return 0;
       }
@@ -334,6 +353,11 @@ export function createCliApp(
         options.runtime,
         {
           tool: matched.tool.name,
+          onProgress: human
+            ? ({ state, progress }) => {
+                io.stderr.write(`${state}${progress === undefined ? "" : " " + progress + "%"}\n`);
+              }
+            : undefined,
           descriptor: matched.tool,
           catalogVersion,
           offlineError: listed.offlineError,

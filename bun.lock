@@ -6,6 +6,7 @@
       "name": "ai-kit",
       "devDependencies": {
         "@types/bun": "latest",
+        "typescript": "6.0.3",
         "zod": "^4.0.0",
       },
     },
@@ -23,11 +24,27 @@
         "@ai-kit/cli": "workspace:*",
       },
     },
+    "examples/ops-cli": {
+      "name": "@ai-kit/example-ops-cli",
+      "dependencies": {
+        "@ai-kit/cli": "workspace:*",
+        "@ai-kit/core": "workspace:*",
+        "zod": "^4.0.0",
+      },
+    },
     "examples/remote-mcp-server": {
       "name": "@ai-kit/example-remote-mcp",
       "dependencies": {
         "@ai-kit/core": "workspace:*",
         "@ai-kit/mcp": "workspace:*",
+      },
+    },
+    "examples/services-cli": {
+      "name": "@ai-kit/example-services-cli",
+      "dependencies": {
+        "@ai-kit/cli": "workspace:*",
+        "@ai-kit/core": "workspace:*",
+        "zod": "^4.0.0",
       },
     },
     "examples/static-cli": {
@@ -61,6 +78,7 @@
       "dependencies": {
         "@ai-kit/core": "workspace:*",
         "@modelcontextprotocol/sdk": "^1.26.0",
+        "@types/node": "^22.0.0 || ^24.0.0 || ^26.0.0",
       },
       "devDependencies": {
         "zod": "^4.0.0",
@@ -76,7 +94,11 @@
 
     "@ai-kit/example-gateway-cli": ["@ai-kit/example-gateway-cli@workspace:examples/gateway-cli"],
 
+    "@ai-kit/example-ops-cli": ["@ai-kit/example-ops-cli@workspace:examples/ops-cli"],
+
     "@ai-kit/example-remote-mcp": ["@ai-kit/example-remote-mcp@workspace:examples/remote-mcp-server"],
+
+    "@ai-kit/example-services-cli": ["@ai-kit/example-services-cli@workspace:examples/services-cli"],
 
     "@ai-kit/example-static-cli": ["@ai-kit/example-static-cli@workspace:examples/static-cli"],
 
@@ -257,6 +279,8 @@
     "toidentifier": ["toidentifier@1.0.1", "", {}, "sha512-o5sSPKEkg/DIQNmH43V0/uerLrpzVedkUh8tGNvaeXpfpuwjKenlSox/2O/BTlZUtEe+JG7s5YhEz608PlAHRA=="],
 
     "type-is": ["type-is@2.1.0", "", { "dependencies": { "content-type": "^2.0.0", "media-typer": "^1.1.0", "mime-types": "^3.0.0" } }, "sha512-faYHw0anBbc/kWF3zFTEnxSFOAGUX9GFbOBthvDdLsIlEoWOFOtS0zgCiQYwIskL9iGXZL3kAXD8OoZ4GmMATA=="],
+
+    "typescript": ["typescript@6.0.3", "", { "bin": { "tsc": "bin/tsc", "tsserver": "bin/tsserver" } }, "sha512-y2TvuxSZPDyQakkFRPZHKFm+KKVqIisdg9/CZwm9ftvKXLP8NRWj38/ODjNbr43SsoXqNuAisEf1GdCxqWcdBw=="],
 
     "undici-types": ["undici-types@8.9.0", "", {}, "sha512-KTDyRTYX8sWmKXAikPHHSyc63CRPETMctyjKFupcC6OBLXT3xsN0e9aF7m+mIXutFWpUXuedtowG7iLOzp0kQg=="],
 

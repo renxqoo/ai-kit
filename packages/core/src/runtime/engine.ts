@@ -3,6 +3,7 @@ import type { AuthResolver } from "../auth/types.js";
 import { selectFromCatalog } from "../catalog/lookup.js";
 import type { CatalogProvider, CatalogSnapshot } from "../catalog/types.js";
 import {
+  type AiKitError,
   ApiError,
   AuthenticationError,
   ConfirmationRequiredError,
@@ -20,6 +21,7 @@ import {
   assertSafeIdempotencyHeader,
   isStructuredData,
 } from "../tool/contract.js";
+import { duration, withDeadline } from "../tool/deadline.js";
 import { redactSensitive } from "../tool/redact.js";
 import { filterToolsByQuery } from "../tool/search.js";
 import { validateToolInput } from "../tool/validate.js";
@@ -64,6 +66,12 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
   const catalog = buildCatalog(localMap, options.catalog);
   const invoker = options.invoker ?? createGatewayInvoker();
   const plugins = [...(options.plugins ?? [])];
+  const observers = plugins
+    .filter((plugin) => plugin.onSettled)
+    .map((plugin) => ({
+      plugin,
+      timeoutMs: duration(plugin.settleTimeoutMs ?? 1000, "settleTimeoutMs"),
+    }));
   const defaultAuth = options.auth;
 
   async function resolveIdentity(
@@ -224,6 +232,9 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
     request: InvokeRequest,
   ): Promise<InvokeResult<T>> {
     const channel = request.channel ?? "sdk";
+    const started = observers.length ? performance.now() : 0;
+    const startedAt = observers.length ? new Date().toISOString() : "";
+    let failure: AiKitError | undefined;
     const dryRun = request.dryRun === true;
     const traceId = request.traceId ?? randomUUID();
     const resolver = request.auth ?? defaultAuth;
@@ -331,11 +342,8 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
         if (plugin.beforeInvoke) await plugin.beforeInvoke(initialEvent);
       }
 
-      const executed = await withAuthRefresh(
-        resolver,
-        authIdentity,
-        request.signal,
-        async (currentAuth) => {
+      const execute = (signal?: AbortSignal) =>
+        withAuthRefresh(resolver, authIdentity, signal, async (currentAuth) => {
           authIdentity = currentAuth;
           const eventForAttempt = makeHookEvent(currentAuth);
           const http = createAttemptHttpClient({
@@ -347,21 +355,22 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
             descriptor: descriptor!,
             auth: currentAuth,
             idempotencyKey: request.idempotencyKey,
-            signal: request.signal,
+            signal,
             plugins,
             hookEvent: eventForAttempt,
           });
 
+          const ctx: ToolExecutionContext = Object.freeze({
+            ...(request.onProgress ? { onProgress: request.onProgress } : {}),
+            http: localTool && dryRun ? wrapReadOnlyHttp(http) : http,
+            auth: currentAuth,
+            channel,
+            dryRun,
+            ...(request.idempotencyKey ? { idempotencyKey: request.idempotencyKey } : {}),
+            ...(signal ? { signal } : {}),
+            traceId,
+          });
           if (localTool) {
-            const ctx: ToolExecutionContext = Object.freeze({
-              http: dryRun ? wrapReadOnlyHttp(http) : http,
-              auth: currentAuth,
-              channel,
-              dryRun,
-              ...(request.idempotencyKey ? { idempotencyKey: request.idempotencyKey } : {}),
-              ...(request.signal ? { signal: request.signal } : {}),
-              traceId,
-            });
             if (dryRun) {
               if (localTool.dryRunPreview) {
                 const preview = await (
@@ -385,19 +394,13 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
             )(ctx, validated);
           }
 
-          return await invoker.invoke(descriptor!, validated, {
-            auth: currentAuth,
-            catalogVersion,
-            channel,
-            dryRun,
-            ...(request.idempotencyKey ? { idempotencyKey: request.idempotencyKey } : {}),
-            ...(request.signal ? { signal: request.signal } : {}),
-            traceId,
-            http,
-          });
-        },
-      );
+          return await invoker.invoke(descriptor!, validated, { ...ctx, catalogVersion });
+        });
 
+      const limit = localTool?.executionLimit?.(validated as never);
+      const executed = limit
+        ? await withDeadline(limit, request.signal, execute)
+        : await execute(request.signal);
       let output = executed.value;
       const finalEvent = makeHookEvent(authIdentity);
 
@@ -423,6 +426,7 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
       };
     } catch (rawError) {
       const error = toAiKitError(rawError);
+      failure = error;
 
       if (
         catalog.invalidate &&
@@ -453,6 +457,30 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
       }
 
       return { ok: false, tool: request.tool, error };
+    } finally {
+      if (observers.length) {
+        const record = Object.freeze({
+          tool: request.tool,
+          traceId,
+          channel,
+          dryRun,
+          startedAt,
+          durationMs: performance.now() - started,
+          subject: authIdentity?.subject ?? null,
+          ok: !failure,
+          ...(failure
+            ? { error: Object.freeze({ category: failure.category, subtype: failure.subtype }) }
+            : {}),
+        });
+        // A slow audit sink cannot prevent another sink from seeing the event.
+        await Promise.allSettled(
+          observers.map(({ plugin, timeoutMs }) =>
+            withDeadline({ timeoutMs }, undefined, async (signal) =>
+              plugin.onSettled!(record, signal),
+            ),
+          ),
+        );
+      }
     }
   }
 

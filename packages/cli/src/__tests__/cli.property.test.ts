@@ -1,3 +1,5 @@
+import { closeSync, mkdtempSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { describe, expect, it } from "bun:test";
 import {
@@ -10,7 +12,7 @@ import {
 } from "@ai-kit/core";
 import * as z from "zod";
 import { forAll } from "../../../core/src/__tests__/pbt.js";
-import { createCli, type CliIo } from "../index.js";
+import { createCli, defineTask, resolveOutcome, type CliIo } from "../index.js";
 
 const ALNUM = "abcdefghijklmnopqrstuvwxyz";
 
@@ -40,6 +42,45 @@ function makeIo(): CliIo & { out: string; err: string } {
 }
 
 describe("@ai-kit/cli — Property Tests for Routing, Coercion, & Output Contract", () => {
+  it("redirected stdin consumes only remaining bytes once and enforces the document limit", () => {
+    const entry = resolve(import.meta.dir, "../../../../examples/static-cli/src/index.ts");
+    const dir = mkdtempSync(resolve(tmpdir(), "cli-offset-"));
+    const file = resolve(dir, "input");
+    const limit = 1024 * 1024;
+    try {
+      for (const size of [0, 42, limit, limit + 1]) {
+        const prefix = Buffer.from('{"name":"Already consumed"}\n');
+        const suffix = size ? '{"name":"Remaining"}'.padEnd(size) : "";
+        writeFileSync(file, prefix.toString() + suffix);
+        const fd = openSync(file, "r");
+        try {
+          expect(readSync(fd, Buffer.alloc(prefix.length))).toBe(prefix.length);
+          const run = () =>
+            Bun.spawnSync({
+              cmd: [process.execPath, entry, "hello.greet", "--json"],
+              stdin: fd,
+              timeout: 5000,
+            });
+          const result = run();
+          if (size && size <= limit) {
+            expect(result.exitCode, result.stderr.toString()).toBe(0);
+            expect(JSON.parse(result.stdout.toString()).data.greeting).toBe("Hello, Remaining.");
+          } else {
+            expect(result.exitCode).toBe(2);
+            expect(JSON.parse(result.stderr.toString()).error.subtype).toBe(
+              size ? "payload_too_large" : "invalid_argument",
+            );
+          }
+          if (size <= limit) expect(run().exitCode).toBe(2);
+        } finally {
+          closeSync(fd);
+        }
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("reads a JSON document through a real Bun pipe and emits a single tool result", async () => {
     const entry = resolve(import.meta.dir, "../../../../examples/static-cli/src/index.ts");
     await forAll({ runs: 6, seed: 816 }, (rng) => {
@@ -880,4 +921,64 @@ describe("@ai-kit/cli — Property Tests for Routing, Coercion, & Output Contrac
       });
     });
   });
+});
+
+it("explicit outcomes and task waits keep stdout machine-readable and report progress only for humans", async () => {
+  for (const human of [true, false]) {
+    let polls = 0;
+    const seen: string[] = [];
+    const cli = createCli({
+      name: "sdk",
+      plugins: [
+        {
+          name: "observer",
+          onSettled: (record) => {
+            seen.push(record.tool);
+          },
+        },
+      ],
+      tools: [
+        defineTool({
+          name: "article",
+          run: () => resolveOutcome({ state: "failed", message: "rejected" }),
+        }),
+        defineTool({ name: "report", run: () => resolveOutcome({ state: "queued", id: "42" }) }),
+        ...defineTask({
+          name: "video",
+          input: z.object({ prompt: z.string() }),
+          intervalMs: 1,
+          start: (_, input) => ({ state: "queued", id: input.prompt }),
+          status: (_, id) =>
+            polls++ === 0
+              ? { id, state: "running", progress: 30 }
+              : { id, state: "succeeded", progress: 100, data: { asset: "file" } },
+        }),
+      ],
+    });
+    const format = human ? "--no-json" : "--json";
+    const io = makeIo();
+    expect(await cli.execute(["video", "wait", "job123", format], io)).toBe(0);
+    if (human) {
+      expect(io.err).toBe("running 30%\nsucceeded 100%\n");
+      expect(io.out).toContain("file");
+    } else {
+      expect(io.err).toBe("");
+      expect(JSON.parse(io.out)).toEqual({
+        ok: true,
+        source: "video.wait",
+        data: { asset: "file" },
+      });
+    }
+    for (const [name, subtype] of [
+      ["article", "operation_failed"],
+      ["report", "task_pending"],
+    ] as const) {
+      const failure = makeIo();
+      expect(await cli.execute([name, format], failure)).toBe(1);
+      expect(failure.err).toContain(subtype);
+      if (name === "report") expect(failure.err).toContain("42");
+      expect(failure.out).toBe("");
+    }
+    expect(seen).toEqual(["video.wait", "article", "report"]);
+  }
 });

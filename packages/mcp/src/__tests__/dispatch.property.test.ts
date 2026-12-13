@@ -1,5 +1,5 @@
 import { expect, it, setSystemTime } from "bun:test";
-import { createHttpCatalog, createRuntime, defineTool } from "@ai-kit/core";
+import { createHttpCatalog, createRuntime, defineService, defineTool } from "@ai-kit/core";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import * as z from "zod";
 import { forAll } from "../../../core/src/__tests__/pbt.js";
@@ -736,5 +736,69 @@ it("verbose meta search returns precisely the matching descriptors in one call",
     expect((await call(mcp, "search_tools", { verbose: "false" })).error).toBeDefined();
   } finally {
     await mcp.close();
+  }
+});
+
+it("HTTP MCP direct and meta dispatch preserve service-specific routing, inputs and confirmation", async () => {
+  const calls: string[] = [];
+  const runtime = createRuntime({
+    tools: [
+      ...defineService({
+        namespace: "inventory",
+        operations: [
+          {
+            name: "sync",
+            method: "UpdateV3",
+            inputSchema: {
+              type: "object",
+              properties: { _confirm: { type: "string" } },
+              required: ["_confirm"],
+              additionalProperties: false,
+            },
+            policy: { mode: "write", confirmation: "required", dryRun: true },
+          },
+        ],
+        invoke(operation, input, ctx) {
+          calls.push(operation.method);
+          return { data: { value: input._confirm, channel: ctx.channel } };
+        },
+      }),
+      defineTool({ name: "offline", openWorld: false, run: () => ({ data: null }) }),
+    ],
+  });
+  for (const mode of ["direct", "meta"] as const) {
+    calls.length = 0;
+    const mcp = createHttpMcpHandler({ ...app, runtime, mode });
+    try {
+      const input = { _confirm: "business" };
+      const run = (confirm: boolean, preview: boolean) =>
+        mode === "direct"
+          ? call(mcp, "inventory_sync", { input, _confirm: confirm, _dryRun: preview })
+          : call(mcp, "invoke_tool", {
+              name: "inventory.sync",
+              input,
+              confirmed: confirm,
+              dryRun: preview,
+            });
+      const published =
+        mode === "direct"
+          ? await list(mcp)
+          : (await call(mcp, "search_tools", { verbose: true })).data;
+      expect(JSON.stringify(published)).not.toContain("UpdateV3");
+      if (mode === "direct")
+        expect(published).toMatchObject([
+          { name: "inventory_sync", annotations: { openWorldHint: true } },
+          { name: "offline", annotations: { openWorldHint: false } },
+        ]);
+      expect(await run(false, false)).toMatchObject({ error: { subtype: "high_risk_write" } });
+      expect(await run(false, true)).toMatchObject({ data: { preview: input } });
+      expect(calls).toEqual([]);
+      expect(await run(true, false)).toMatchObject({
+        data: { value: "business", channel: "mcp-http" },
+      });
+      expect(calls).toEqual(["UpdateV3"]);
+    } finally {
+      await mcp.close();
+    }
   }
 });

@@ -1,4 +1,6 @@
 import { InternalError, ValidationError } from "../errors/index.js";
+import type { ToolHttpResponse } from "../http/types.js";
+import { resolveOutcome, type ToolOutcome } from "../tool/outcome.js";
 import { hasControlChars, isStructuredData, validateRemoteHttpBinding } from "../tool/contract.js";
 import { redactSensitive } from "../tool/redact.js";
 import { isPlainRecord } from "../tool/validate.js";
@@ -6,6 +8,11 @@ import type { ToolDescriptor, ToolMeta, ToolOutput } from "../tool/types.js";
 import type { RemoteInvokeContext, RemoteInvoker } from "./types.js";
 
 export interface GatewayInvokerOptions {
+  /** Opt in per remote tool. Return undefined to preserve the normal gateway or REST contract. */
+  mapResponse?: (
+    response: ToolHttpResponse<unknown>,
+    tool: ToolDescriptor,
+  ) => ToolOutcome | undefined;
   /** Path template for unified gateway invocation. Defaults to `/v1/tools/{name}/invoke`. */
   invokePathTemplate?: string;
 }
@@ -32,7 +39,7 @@ export function createGatewayInvoker(options: GatewayInvokerOptions = {}): Remot
       if (ctx.dryRun) headers["x-dry-run"] = "true";
 
       if (tool.http) {
-        return invokeDeclarativeRest(tool, input, headers, ctx);
+        return invokeDeclarativeRest(tool, input, headers, ctx, options.mapResponse);
       }
 
       const path = pathTemplate.replace("{name}", encodeURIComponent(tool.name));
@@ -41,7 +48,7 @@ export function createGatewayInvoker(options: GatewayInvokerOptions = {}): Remot
         { input, dryRun: ctx.dryRun },
         { headers, signal: ctx.signal },
       );
-      return normalizeRemoteOutput(tool.name, response.data, ctx.catalogVersion, ctx.dryRun, true);
+      return remoteOutput(tool, response, ctx, options.mapResponse);
     },
   };
 }
@@ -51,6 +58,7 @@ async function invokeDeclarativeRest(
   input: Record<string, unknown>,
   headers: Record<string, string>,
   ctx: RemoteInvokeContext,
+  mapResponse: GatewayInvokerOptions["mapResponse"],
 ): Promise<ToolOutput> {
   // Always validate binding defensively even for custom CatalogProvider implementations.
   const binding = validateRemoteHttpBinding(tool.name, tool.http);
@@ -138,8 +146,28 @@ async function invokeDeclarativeRest(
       : { body: rest }),
   });
 
-  // Declarative REST responses are raw business JSON, NOT unified { data, meta } envelopes.
-  return normalizeRemoteOutput(tool.name, response.data, ctx.catalogVersion, ctx.dryRun, false);
+  return remoteOutput(tool, response, ctx, mapResponse);
+}
+
+function remoteOutput(
+  tool: ToolDescriptor,
+  response: ToolHttpResponse<unknown>,
+  ctx: RemoteInvokeContext,
+  mapResponse: GatewayInvokerOptions["mapResponse"],
+) {
+  const mapped = mapResponse?.(response, tool);
+  if (mapped !== undefined) {
+    const output = resolveOutcome(mapped);
+    return { data: output.data, meta: buildMeta(output.meta, ctx.catalogVersion, ctx.dryRun) };
+  }
+  // REST tool responses are raw business data. Only the gateway protocol unwraps envelopes.
+  return normalizeRemoteOutput(
+    tool.name,
+    response.data,
+    ctx.catalogVersion,
+    ctx.dryRun,
+    !tool.http,
+  );
 }
 
 function normalizeRemoteOutput(
