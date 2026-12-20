@@ -37,6 +37,10 @@ const mcp = createHttpMcpHandler({ name: "demo", version: "1.0.0", runtime });
 // Pass mcp.fetch to your HTTP server. Call await mcp.close() during shutdown.
 ```
 
+## Write safety
+
+Every HTTP catalog entry needs an explicit `policy.mode` of `"read"` or `"write"`. The SDK rejects malformed policies. Writes default to one execution attempt. Enable `retryOn401: true` only with `idempotency: "required"` and a provider that deduplicates all effects by key. See [retrying after a 401](https://github.com/renxqoo/ai-kit/blob/main/docs/operations.md#retrying-after-a-401).
+
 ## Entry points
 
 All exports ship together. Use the root for convenience or import a specific module.

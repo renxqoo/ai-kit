@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "26"
+          package-manager-cache: false
+      - uses: oven-sh/setup-bun@v2
+        with:
+          # The workspace uses Bun's built-in check, lint and fmt commands.
+          bun-version: canary
+      - name: Report toolchain
+        run: |
+          bun --revision
+          node --version
+          npm --version
+      - run: bun install --frozen-lockfile
+      - name: Check types, lint, formatting and tests
+        run: bun run verify
+      - name: Test the npm archive with Node and Bun
+        run: bun run verify:npm

@@ -50,6 +50,8 @@ export const cancelOrder = defineTool({
 
 Map provider-specific response semantics explicitly with `resolveOutcome` or `createGatewayInvoker({ mapResponse })`. For asynchronous work, spread `...defineTask({ name, input, start, status, cancel })` into your tool list. Check permissions on each task ID. Only offer cancellation when supported. The wait tool reports the terminal result. Use `beforeInvoke` for access checks and `onSettled` for best-effort audit events. Scope any `runIdempotent` receipts to the principal and resource and enforce deduplication at the provider.
 
+Give every gateway tool an explicit read or write policy. Enable `retryOn401: true` only with `idempotency: "required"` and guaranteed upstream deduplication. The runtime rechecks `beforeInvoke` on each retry.
+
 ### 2. When the service uses OAuth 2.1 (RFC 8414 / 8628 / 7591 / 8707 / 9728)
 
 - **CLI + Local stdio MCP**: use `createGatewayCli({ name, gateway, stateDir, oauth: { clientId, scopes } })` from `@myriosx/toolkit/cli`. Configure `oauth.issuer` if separate. The returned app exposes `runtime` and `authManager`. Keep the prior `stateDir` and `oauth.namespace` when migrating a known gateway.

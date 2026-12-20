@@ -318,7 +318,7 @@ it("gateway shorthand shares the configured transport and store across discovery
       calls.push(String(url));
       return Response.json(
         String(url).endsWith("/v1/tools")
-          ? { tools: [{ name: "hello" }] }
+          ? { tools: [{ name: "hello", policy: { mode: "read" } }] }
           : { data: { greeting: "Hello" } },
       );
     },
@@ -381,12 +381,47 @@ it("human gateway errors still report a useful message with nonstandard issue de
       oauth: { staticBearerToken: "demo-fixture" },
       fetch: async (url) =>
         String(url).endsWith("/v1/tools")
-          ? Response.json({ tools: [{ name: "find" }] })
+          ? Response.json({ tools: [{ name: "find", policy: { mode: "read" } }] })
           : Response.json({ message: "Unknown field", details: { issues } }, { status: 422 }),
     });
     const failed = await run(app, "find");
     expect(failed.code).toBe(2);
     expect(failed.err).toContain("Unknown field");
     expect(failed.err).toContain("demo find --help");
+  }
+});
+
+it("gateway CLI rejects invalid confirmation and tells callers to reconcile an uncertain write", async () => {
+  for (const confirmation of ["require", "required"]) {
+    let commits = 0;
+    const app = createGatewayCli({
+      name: "demo",
+      gateway: "https://gateway.example",
+      store: createMemoryStore(),
+      oauth: { staticBearerToken: "test" },
+      fetch: async (url) => {
+        if (String(url).endsWith("/v1/tools")) {
+          return Response.json({
+            tools: [{ name: "save", policy: { mode: "write", confirmation } }],
+          });
+        }
+        commits++;
+        return new Response(null, { status: 401 });
+      },
+    });
+    const result = await run(app, "save", "--yes", "--json");
+    if (confirmation === "require") {
+      expect(result.code).toBe(5);
+      expect(JSON.parse(result.err).error.subtype).toBe("invalid_catalog_response");
+      expect(commits).toBe(0);
+    } else {
+      expect(result.code).toBe(3);
+      expect(JSON.parse(result.err).error).toMatchObject({ code: 401, retryable: false });
+      expect(commits).toBe(1);
+      expect((await run(app, "save", "--yes")).err).toContain(
+        "Check whether the write took effect",
+      );
+      expect(commits).toBe(2);
+    }
   }
 });

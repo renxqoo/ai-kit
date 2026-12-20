@@ -13,12 +13,13 @@ import {
   toAiKitError,
   ValidationError,
 } from "../errors/index.js";
-import { createHttpClient, joinUrl } from "../http/client.js";
+import { createHttpClient, joinUrl, mergeHeaders } from "../http/client.js";
 import type { ToolHttpClient, ToolHttpRequest } from "../http/types.js";
 import { makeCancelledError } from "../store/concurrency.js";
 import {
   assertSafeHeaderValue,
   assertSafeIdempotencyHeader,
+  assertExecutionPolicy,
   isStructuredData,
 } from "../tool/contract.js";
 import { duration, withDeadline } from "../tool/deadline.js";
@@ -51,6 +52,7 @@ import type {
 export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
   const localMap = new Map<string, AnyLocalTool>();
   for (const tool of options.tools ?? []) {
+    assertExecutionPolicy(tool.descriptor);
     if (localMap.has(tool.descriptor.name)) {
       throw new InternalError({
         subtype: "duplicate_tool",
@@ -99,18 +101,21 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
     resolver: AuthResolver | undefined,
     initialIdentity: AuthIdentity | null,
     signal: AbortSignal | undefined,
-    operation: (identity: AuthIdentity | null) => Promise<T>,
+    operation: (identity: AuthIdentity | null, retry: boolean) => Promise<T>,
   ): Promise<{ value: T; auth: AuthIdentity | null }> {
-    async function attempt(auth: AuthIdentity | null) {
+    async function attempt(auth: AuthIdentity | null, retry: boolean) {
       if (signal?.aborted) throw makeCancelledError("Operation cancelled", signal.reason);
-      return { value: await operation(auth), auth };
+      return { value: await operation(auth, retry), auth };
     }
+    const subject = initialIdentity?.subject;
+    const sessionId = initialIdentity?.sessionId;
     try {
-      return await attempt(initialIdentity);
+      return await attempt(initialIdentity, false);
     } catch (error) {
       if (
         !(error instanceof AuthenticationError) ||
         error.code !== 401 ||
+        error.retryable === false ||
         !initialIdentity ||
         !resolver?.refresh
       ) {
@@ -127,8 +132,15 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
           cause: error,
         });
       }
+      if (refreshed.subject !== subject || refreshed.sessionId !== sessionId) {
+        throw new AuthenticationError({
+          subtype: "identity_changed",
+          message: "The active account or session changed during refresh",
+          retryable: false,
+        });
+      }
       // Errors from this attempt propagate directly. There is no second refresh.
-      return attempt(refreshed);
+      return attempt(refreshed, true);
     }
   }
 
@@ -242,7 +254,7 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
     let descriptor: ToolDescriptor | null = null;
     let authIdentity: AuthIdentity | null = null;
     const input = request.input === undefined ? {} : request.input;
-    let redactedInput: unknown = input;
+    let redactedInput: unknown;
     let catalogVersion: string | undefined = request.catalogVersion;
 
     try {
@@ -309,12 +321,12 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
         });
       }
 
+      // Callers may supply their own descriptor or CatalogProvider.
+      assertExecutionPolicy(descriptor);
       const sensitiveFields =
         descriptor.policy.mode === "write" ? descriptor.policy.sensitiveFields : undefined;
       // Redact IMMEDIATELY before validation so `plugin.onError` NEVER observes raw secrets.
-      if (sensitiveFields?.length) {
-        redactedInput = redactSensitive(input, sensitiveFields);
-      }
+      redactedInput = sensitiveFields?.length ? redactSensitive(input, sensitiveFields) : input;
 
       const localTool = descriptor.source === "local" ? localMatch : undefined;
       const validated = await validateToolInput(descriptor.inputSchema, input, localTool?.schema);
@@ -339,15 +351,28 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
           auth,
         });
 
-      const initialEvent = makeHookEvent(authIdentity);
-      for (const plugin of plugins) {
-        if (plugin.beforeInvoke) await plugin.beforeInvoke(initialEvent);
-      }
+      const authorize = async (event: InvokeHookEvent) => {
+        for (const plugin of plugins) {
+          if (plugin.beforeInvoke) await plugin.beforeInvoke(event);
+        }
+      };
+      // A rejection by an authorization hook must never initiate a credential retry.
+      await authorize(makeHookEvent(authIdentity));
 
+      const canReplay =
+        dryRun ||
+        descriptor.policy.mode === "read" ||
+        (descriptor.policy.retryOn401 === true && !!idempotencyKey);
+
+      const refresh = canReplay ? resolver : undefined;
       const execute = (signal?: AbortSignal) =>
-        withAuthRefresh(resolver, authIdentity, signal, async (currentAuth) => {
-          authIdentity = currentAuth;
-          const eventForAttempt = makeHookEvent(currentAuth);
+        withAuthRefresh(refresh, authIdentity, signal, async (auth, retry) => {
+          authIdentity = auth;
+          const eventForAttempt = makeHookEvent(auth);
+          if (retry) {
+            await authorize(eventForAttempt);
+            if (signal?.aborted) throw makeCancelledError("Operation cancelled", signal.reason);
+          }
           const http = createAttemptHttpClient({
             baseUrl,
             baseOrigin,
@@ -355,7 +380,7 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
             maxResponseBytes: options.maxResponseBytes,
             fetchImpl: options.fetch ?? gateway?.fetch,
             descriptor: descriptor!,
-            auth: currentAuth,
+            auth,
             idempotencyKey,
             signal,
             plugins,
@@ -365,7 +390,7 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
           const ctx: ToolExecutionContext = Object.freeze({
             ...(request.onProgress ? { onProgress: request.onProgress } : {}),
             http: localTool && dryRun ? wrapReadOnlyHttp(http) : http,
-            auth: currentAuth,
+            auth,
             channel,
             dryRun,
             ...(idempotencyKey ? { idempotencyKey } : {}),
@@ -427,7 +452,21 @@ export function createRuntime(options: CreateRuntimeOptions = {}): ToolRuntime {
         ...(output.meta ? { meta: output.meta } : {}),
       };
     } catch (rawError) {
-      const error = toAiKitError(rawError);
+      const error =
+        descriptor?.policy?.mode === "write" &&
+        !dryRun &&
+        rawError instanceof AuthenticationError &&
+        rawError.code === 401
+          ? new AuthenticationError({
+              subtype: rawError.subtype,
+              code: 401,
+              message: rawError.message,
+              details: rawError.details,
+              hint: "Check whether the write took effect before resubmitting it. Reuse the original idempotency key if supplied.",
+              retryable: false,
+              cause: rawError,
+            })
+          : toAiKitError(rawError);
       failure = error;
 
       if (
@@ -578,12 +617,12 @@ function createAttemptHttpClient(params: AttemptHttpParams): ToolHttpClient {
         }
       }
 
-      if (
-        params.idempotencyKey &&
-        params.descriptor.policy.mode === "write" &&
-        current.method !== "GET"
-      ) {
-        const headerName = params.descriptor.policy.idempotencyHeader ?? "idempotency-key";
+      const policy = params.descriptor.policy;
+      const headerName =
+        policy.mode === "write" ? (policy.idempotencyHeader ?? "idempotency-key") : undefined;
+      const replay =
+        policy.mode === "write" && policy.retryOn401 === true && !params.hookEvent.dryRun;
+      if (params.idempotencyKey && headerName && current.method !== "GET") {
         assertSafeIdempotencyHeader(headerName);
         const lowerHeader = headerName.toLowerCase();
         const alreadySet = Object.keys(current.headers ?? {}).some(
@@ -599,6 +638,18 @@ function createAttemptHttpClient(params: AttemptHttpParams): ToolHttpClient {
           const signal = current.signal;
           current = withRequestSignal(await plugin.beforeHttp(current, params.hookEvent), signal);
         }
+      }
+      if (replay && headerName && current.method !== "GET") {
+        // Check the exact normalized headers that the HTTP client will send after all plugins.
+        const headers = mergeHeaders(current.headers);
+        if (!params.idempotencyKey || headers[headerName.toLowerCase()] !== params.idempotencyKey) {
+          throw new PolicyError({
+            subtype: "idempotency_key_mismatch",
+            message: "A replayable write must send the original idempotency key",
+            retryable: false,
+          });
+        }
+        return { ...current, headers };
       }
       return current;
     },
@@ -679,10 +730,15 @@ function buildCatalog(
     };
   }
 
+  const listRemote: CatalogProvider["list"] = async (auth, opts) => {
+    const remote = await remoteCatalog.list(auth, opts);
+    for (const tool of remote.tools) assertExecutionPolicy(tool);
+    return remote;
+  };
   return {
     gateway: remoteCatalog.gateway,
     async list(auth, opts) {
-      const remote = await remoteCatalog.list(auth, opts);
+      const remote = await listRemote(auth, opts);
       if (localDescriptors.length === 0) return remote;
       const merged = new Map<string, ToolDescriptor>();
       for (const tool of localDescriptors) merged.set(tool.name, tool);
@@ -691,10 +747,14 @@ function buildCatalog(
     },
     async get(name, auth, opts) {
       const local = localMap.get(name);
-      if (!local) return remoteCatalog.get(name, auth, opts);
+      if (!local) {
+        const tool = await remoteCatalog.get(name, auth, opts);
+        if (tool) assertExecutionPolicy(tool);
+        return tool;
+      }
       // A local match is a hit in a hybrid listing. Check for a remote override
       // without treating a remote-only miss as a reason to force another fetch.
-      const remote = await remoteCatalog.list(auth, opts);
+      const remote = await listRemote(auth, opts);
       return remote.tools.find((tool) => tool.name === name) ?? local.descriptor;
     },
     async search(query, auth, opts) {

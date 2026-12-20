@@ -69,6 +69,7 @@ When `describe <tool>` reports `policy.mode === "write"`:
    ```
 2. If `policy.confirmation === "required"`, obtain explicit human approval before passing `--yes` (`-y`). Calling without `--yes` fails safely with **exit code 10**.
 3. If `policy.idempotency` is set, generate one caller-owned `--idempotency-key <uuid>` and reuse the exact same key on retries of the same operation.
+4. After a write returns 401, check whether it took effect before submitting again. Respect `retryable: false`. Signing in again does not resolve an uncertain write.
 
 ### 5. Handle Errors by Exit Code
 

@@ -77,6 +77,7 @@ export interface RuntimePlugin {
   settleTimeoutMs?: number;
   /** Best-effort observation once per invocation, including validation and policy failures. */
   onSettled?(record: InvocationRecord, signal: AbortSignal): Promise<void> | void;
+  /** Authorize each attempt, including the refreshed identity after a retryable 401. */
   beforeInvoke?(event: InvokeHookEvent): Promise<void> | void;
   beforeHttp?(
     request: Readonly<ToolHttpRequest>,

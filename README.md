@@ -147,6 +147,8 @@ For read tools that declare a string `nextToken` and return paginated arrays, `-
 
 ## Development
 
+Use Bun Canary for the workspace checks, including the built-in `bun lint` command. Node.js 26 and npm are also needed to verify the packed SDK.
+
 ```bash
 bun install
 bun check        # TypeScript typecheck
@@ -155,6 +157,10 @@ bun fmt --check  # Format check
 bun test         # Unit & integration tests
 bun run verify   # Run the workspace checks
 ```
+
+[CI](.github/workflows/ci.yml) runs on every push and pull request and supports manual runs. It installs the frozen lockfile, runs `bun run verify` and checks the packed SDK with `bun run verify:npm`. The workflow has read-only repository permissions and does not publish packages.
+
+When upgrading a gateway, [declare an explicit policy](docs/gateway-contract.md#tool-policies) for each tool before updating clients. Writes now require an explicit opt-in for [automatic 401 retries](docs/operations.md#retrying-after-a-401).
 
 ## Release the SDK to npm
 

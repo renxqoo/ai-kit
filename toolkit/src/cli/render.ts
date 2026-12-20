@@ -44,6 +44,7 @@ export function renderHumanError(
   } else if (error.subtype === "tool_disabled" || error.details?.catalogOutdated) {
     lines.push("Run `" + bin + " tools --refresh` to see the current commands.");
   } else if (error.category === "authentication" && hasAuth) {
+    if (tool?.policy.mode === "write" && error.code === 401 && error.hint) lines.push(error.hint);
     lines.push(`Run \`${bin} auth login\` to sign in.`);
   } else if (tool && error.category === "confirmation") {
     if (tool.policy.mode === "write" && tool.policy.dryRun)

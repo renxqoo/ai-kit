@@ -61,7 +61,7 @@ async function invokeDeclarativeRest(
   mapResponse: GatewayInvokerOptions["mapResponse"],
 ): Promise<ToolOutput> {
   // Always validate binding defensively even for custom CatalogProvider implementations.
-  const binding = validateRemoteHttpBinding(tool.name, tool.http);
+  const binding = validateRemoteHttpBinding(tool.name, tool.http, tool.policy);
   const consumed = new Set<string>();
   const sensitive = tool.policy.mode === "write" ? tool.policy.sensitiveFields : undefined;
   const sensitiveRootKeys = new Set(

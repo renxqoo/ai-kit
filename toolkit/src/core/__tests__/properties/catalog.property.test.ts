@@ -169,7 +169,10 @@ it("duplicate remote names cannot make describe, routing and invocation select d
       fetch: async () =>
         Response.json({
           version: "v1",
-          tools: [{ name }, { name, policy: { mode: "write", confirmation: "required" } }],
+          tools: [
+            { name, policy: { mode: "read" } },
+            { name, policy: { mode: "write", confirmation: "required" } },
+          ],
         }),
     });
     const runtime = createRuntime({ catalog });

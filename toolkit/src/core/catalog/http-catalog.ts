@@ -5,14 +5,14 @@ import { classifyHttpError, createHttpClient, type FetchLike } from "../http/cli
 import { createSingleflight, makeCancelledError } from "../store/concurrency.js";
 import type { KeyValueStore } from "../store/types.js";
 import {
-  assertSafeIdempotencyHeader,
+  assertToolPolicy,
   assertValidToolName,
   deriveToolGroup,
   validateRemoteHttpBinding,
 } from "../tool/contract.js";
 import { filterToolsByQuery } from "../tool/search.js";
 import { isPlainRecord } from "../tool/validate.js";
-import type { AuthIdentity, ToolDescriptor, ToolPolicy } from "../tool/types.js";
+import type { AuthIdentity, ToolDescriptor } from "../tool/types.js";
 import type { CatalogProvider, CatalogQueryOptions, CatalogSnapshot } from "./types.js";
 
 export interface HttpCatalogOptions {
@@ -76,46 +76,42 @@ export function createHttpCatalog(options: HttpCatalogOptions): CatalogProvider 
           const headers: Record<string, string> = { accept: "application/json" };
           if (auth?.token) headers.authorization = `Bearer ${auth.token}`;
           if (cached?.etag) headers["if-none-match"] = cached.etag;
-          const res = await http.get<unknown>(toolsPath, {
-            headers,
-            signal: sharedSignal,
-            allowHttpErrors: true,
-          });
-          if (res.status >= 400) throw classifyHttpError(res);
-
           let snapshot: CatalogSnapshot;
-          if (res.status === 304 && cached?.etag) {
-            snapshot = {
-              ...cached,
-              etag: res.headers.etag ?? cached.etag,
-              fetchedAt: Date.now(),
-              fromCache: false,
-            };
-          } else if (res.status >= 200 && res.status < 300) {
-            const parsed = (options.parseResponse ?? defaultParseCatalogResponse)(res.data);
-            const names = new Set<string>();
-            for (const tool of parsed.tools) {
-              if (names.has(tool.name)) {
-                throw new InternalError({
-                  subtype: "invalid_catalog_response",
-                  message: `Duplicate catalog tool name "${tool.name}"`,
-                });
-              }
-              names.add(tool.name);
-            }
-            snapshot = {
-              version: parsed.version,
-              ...(res.headers.etag ? { etag: res.headers.etag } : {}),
-              fetchedAt: Date.now(),
-              tools: parsed.tools,
-              fromCache: false,
-            };
-          } else {
-            throw new InternalError({
-              subtype: "unexpected_catalog_status",
-              code: res.status,
-              message: `Gateway catalog endpoint returned unexpected HTTP ${res.status}`,
+          try {
+            const res = await http.get<unknown>(toolsPath, {
+              headers,
+              signal: sharedSignal,
+              allowHttpErrors: true,
             });
+            if (res.status >= 400) throw classifyHttpError(res);
+
+            if (res.status === 304 && cached?.etag) {
+              snapshot = {
+                ...cached,
+                etag: res.headers.etag ?? cached.etag,
+                fetchedAt: Date.now(),
+                fromCache: false,
+              };
+            } else if (res.status >= 200 && res.status < 300) {
+              snapshot = {
+                ...parseCatalogResponse(res.data, options.parseResponse),
+                ...(res.headers.etag ? { etag: res.headers.etag } : {}),
+                fetchedAt: Date.now(),
+                fromCache: false,
+              };
+            } else {
+              throw new InternalError({
+                subtype: "unexpected_catalog_status",
+                code: res.status,
+                message: `Gateway catalog endpoint returned unexpected HTTP ${res.status}`,
+              });
+            }
+          } catch (error) {
+            // Includes malformed JSON rejected before the response reaches the catalog parser.
+            if (cached && error instanceof InternalError && (await entry.current())) {
+              await cache.invalidate(auth);
+            }
+            throw error;
           }
           await entry.save(snapshot);
           return snapshot;
@@ -153,36 +149,48 @@ export function createHttpCatalog(options: HttpCatalogOptions): CatalogProvider 
   };
 }
 
-function defaultParseCatalogResponse(payload: unknown): {
-  version: string;
-  tools: ToolDescriptor[];
-} {
-  if (!isPlainRecord(payload)) {
+function parseCatalogResponse(data: unknown, parse?: HttpCatalogOptions["parseResponse"]) {
+  let payload = data;
+  if (parse) {
+    try {
+      payload = parse(data);
+    } catch (cause) {
+      throw new InternalError({
+        subtype: "invalid_catalog_response",
+        message: "The configured catalog parser rejected the gateway response",
+        cause,
+      });
+    }
+  }
+  if (!isPlainRecord(payload) || !Array.isArray(payload.tools)) {
     throw new InternalError({
       subtype: "invalid_catalog_response",
-      message: "Catalog response must be a JSON object",
+      message: "Expected a catalog object with a tools array",
     });
   }
-  const rawTools = Array.isArray(payload.tools) ? payload.tools : null;
-  if (!rawTools) {
+  const version = parse ? payload.version : (payload.version ?? payload.catalogVersion ?? "1");
+  if (typeof version !== "string" || !version) {
     throw new InternalError({
       subtype: "invalid_catalog_response",
-      message: "Catalog response is missing `tools` array",
+      message: "Expected a nonempty catalog version",
     });
   }
-
-  const version =
-    typeof payload.version === "string" && payload.version
-      ? payload.version
-      : typeof payload.catalogVersion === "string" && payload.catalogVersion
-        ? payload.catalogVersion
-        : "1";
-
-  const tools: ToolDescriptor[] = rawTools.map((raw, idx) => normalizeRemoteTool(raw, idx));
+  const names = new Set<string>();
+  const tools = payload.tools.map((raw, index) => {
+    const tool = normalizeRemoteTool(raw, index, !!parse);
+    if (names.has(tool.name)) {
+      throw new InternalError({
+        subtype: "invalid_catalog_response",
+        message: `Duplicate catalog tool name "${tool.name}"`,
+      });
+    }
+    names.add(tool.name);
+    return tool;
+  });
   return { version, tools };
 }
 
-function normalizeRemoteTool(raw: unknown, index: number): ToolDescriptor {
+function normalizeRemoteTool(raw: unknown, index: number, custom: boolean): ToolDescriptor {
   if (!isPlainRecord(raw)) {
     throw new InternalError({
       subtype: "invalid_catalog_response",
@@ -195,21 +203,38 @@ function normalizeRemoteTool(raw: unknown, index: number): ToolDescriptor {
       message: `Catalog tool at index ${index} is missing a valid name`,
     });
   }
-  assertValidToolName(raw.name);
+  // Custom parsers can map provider-specific names, but must honor the same execution policy.
+  if (!custom) assertValidToolName(raw.name);
+  if ((custom || raw.source !== undefined) && raw.source !== "remote") {
+    throw new InternalError({
+      subtype: "invalid_catalog_response",
+      message: `Expected a remote binding for "${raw.name}"`,
+    });
+  }
 
   const description = typeof raw.description === "string" ? raw.description : "";
-  const inputSchema = isPlainRecord(raw.inputSchema)
-    ? raw.inputSchema
-    : { type: "object", properties: {} };
-
-  const policy = normalizePolicy(raw.policy);
+  const inputSchema =
+    raw.inputSchema === undefined && !custom ? { type: "object", properties: {} } : raw.inputSchema;
+  if (
+    !isPlainRecord(inputSchema) ||
+    (inputSchema.type !== undefined && inputSchema.type !== "object")
+  ) {
+    throw new InternalError({
+      subtype: "invalid_catalog_response",
+      message: `Expected an object input schema for "${raw.name}"`,
+    });
+  }
+  const policy = raw.policy;
+  assertToolPolicy(policy, raw.name, "invalid_catalog_response");
   const group = deriveToolGroup(
     raw.name,
     typeof raw.group === "string" && raw.group ? raw.group : undefined,
   );
-  const http = raw.http !== undefined ? validateRemoteHttpBinding(raw.name, raw.http) : undefined;
+  const http =
+    raw.http !== undefined ? validateRemoteHttpBinding(raw.name, raw.http, policy) : undefined;
 
   return {
+    ...(custom ? raw : {}),
     name: raw.name,
     ...(group ? { group } : {}),
     description,
@@ -220,35 +245,5 @@ function normalizeRemoteTool(raw: unknown, index: number): ToolDescriptor {
     ...(Array.isArray(raw.examples) ? { examples: raw.examples.filter(isPlainRecord) } : {}),
     ...(typeof raw.usageHint === "string" ? { usageHint: raw.usageHint } : {}),
     ...(http ? { http } : {}),
-  };
-}
-
-function normalizePolicy(raw: unknown): ToolPolicy {
-  if (!isPlainRecord(raw)) return { mode: "read" };
-  if (raw.mode !== "write") return { mode: "read" };
-
-  let idempotencyHeader: string | undefined;
-  if (typeof raw.idempotencyHeader === "string" && raw.idempotencyHeader) {
-    assertSafeIdempotencyHeader(raw.idempotencyHeader);
-    idempotencyHeader = raw.idempotencyHeader;
-  }
-
-  return {
-    mode: "write",
-    ...(raw.confirmation === "required" || raw.confirmation === "none"
-      ? { confirmation: raw.confirmation }
-      : {}),
-    ...(raw.idempotency === "required" || raw.idempotency === "optional"
-      ? { idempotency: raw.idempotency }
-      : {}),
-    ...(idempotencyHeader ? { idempotencyHeader } : {}),
-    ...(typeof raw.dryRun === "boolean" ? { dryRun: raw.dryRun } : {}),
-    ...(Array.isArray(raw.sensitiveFields)
-      ? {
-          sensitiveFields: raw.sensitiveFields.filter(
-            (f): f is `/${string}` => typeof f === "string" && f.startsWith("/"),
-          ),
-        }
-      : {}),
   };
 }

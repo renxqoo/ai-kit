@@ -1,5 +1,5 @@
 import * as z from "zod";
-import { NetworkError, ValidationError } from "../errors/index.js";
+import { InternalError, NetworkError, ValidationError } from "../errors/index.js";
 import { sleepAbortable } from "../store/concurrency.js";
 import { assertValidToolName } from "./contract.js";
 import { duration, withDeadline } from "./deadline.js";
@@ -115,6 +115,12 @@ export function defineTask<Schema extends z.ZodObject, T extends StructuredData 
 ) {
   const { name, intervalMs, timeoutMs, policy } = options;
   assertValidToolName(name);
+  if (policy !== undefined && policy?.mode !== "write") {
+    throw new InternalError({
+      subtype: "invalid_policy",
+      message: `Task "${name}" requires a write policy`,
+    });
+  }
   const start = options.start.bind(options);
   const status = options.status.bind(options);
   const cancel = options.cancel?.bind(options);

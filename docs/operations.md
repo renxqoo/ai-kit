@@ -139,13 +139,30 @@ Each snapshot has a stable, nonblank `id`. Supply one of `queued`, `running`, `s
 - Standalone SDK code can call `waitForTask({ id, status: (id, signal) => ..., onProgress })`. Runtime callers pass `onProgress` to `invoke`. CLI progress goes to stderr in human mode. JSON mode keeps a single result envelope. MCP clients can request numeric progress notifications using a progress token.
 - Multiple task families use ordinary tool discovery. They reserve no global flags or business fields. Register their tools under distinct prefixes and combine them using array spread.
 
+## Retrying after a 401
+
+The runtime can refresh credentials once for a catalog request, read or preview. A committed write defaults to one attempt, even when the caller supplies a key. A final write 401 reports `retryable: false`. Check the provider's state before resubmitting a write whose result is uncertain.
+
+Enable automatic replay only when the provider deduplicates **every** side effect for the same principal, operation, input and key.
+
+```ts
+const policy = {
+  mode: "write",
+  confirmation: "required",
+  idempotency: "required",
+  retryOn401: true,
+} as const;
+```
+
+An opted-in write requires a valid caller key before it can run. The runtime preserves the normalized key and trace ID for one retry, rejects a change of subject or session, and calls `beforeInvoke` again with the refreshed credentials. Keep this hook safe to repeat. `onSettled` runs once per invocation. A task's start policy applies to submission only. Cancellation remains a separate confirmed write without automatic replay.
+
 ## Authorization, receipts and auditing
 
 Pass `plugins` to `createRuntime`, `createCli({ name, tools, plugins })` or `createGatewayCli`. Use `beforeInvoke` to check authorization or verify an approval. Throw a `PolicyError` to block execution. A confirmation flag only indicates caller intent. The authoritative service should enforce the same policy.
 
 `onSettled(record, signal)` observes the invocation after processing. It includes the tool name, channel, trace ID, subject, timestamp, duration, preview flag, success flag and optional error category and subtype. It omits payloads, free-form error messages and tokens. Observers run in parallel with a default wait of 1000 ms each, configurable with `settleTimeoutMs`. A failed observer does not turn a completed write into a retry. This hook is best effort. Use a transactional log in the service for mandatory audit delivery.
 
-The runtime supplies `ctx.idempotencyKey` only for a write that proceeds past preview and confirmation checks. It validates the key, trims outer spaces and uses the same value for the automatic HTTP header on non-GET requests. Explicit header values take precedence.
+The runtime supplies `ctx.idempotencyKey` only for a write that proceeds past preview and confirmation checks. It validates the key, trims outer spaces and uses the same value for the automatic HTTP header on non-GET requests. Explicit headers take precedence for ordinary writes. When `retryOn401` is enabled, the default HTTP client checks the final header after `beforeHttp` and rejects a missing or changed key before sending. When using a custom client, forward the same key on every attempt.
 
 For cooperating callers, `runIdempotent({ store, scope, key, fingerprint, signal }, operation)` serializes operations in one scope and replays successful receipts. Use a stable scope such as `[tenant, subject, operation, resource]`, authorize before lookup and include all behavior-changing parameters in the fingerprint. Only hashes of the key, scope and fingerprint are stored alongside the returned data. Store small JSON-safe references. The default capacity is 100 successful receipts per scope. Evicted keys can run again. An exception stores no receipt.
 

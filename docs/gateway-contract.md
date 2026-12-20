@@ -56,6 +56,23 @@ This document defines the HTTP and OAuth 2.1 contract expected by `@myriosx/tool
 }
 ```
 
+### Tool policies
+
+Every tool in the HTTP catalog must supply `policy`. A read uses exactly `{ "mode": "read" }`. A write uses `"mode": "write"` and may declare the fields below. Extra policy fields and invalid values reject the entire response with `invalid_catalog_response`. This includes responses returned by a custom `parseResponse` callback. A rejected replacement invalidates the previous cached snapshot.
+
+| Write field         | Accepted values                                                                                 |
+| ------------------- | ----------------------------------------------------------------------------------------------- |
+| `confirmation`      | `"required"` or `"none"`                                                                        |
+| `idempotency`       | `"required"` or `"optional"`                                                                    |
+| `idempotencyHeader` | `"Idempotency-Key"` or a permitted `X-*` header                                                 |
+| `retryOn401`        | Boolean, defaults to false. True requires `idempotency: "required"` and upstream deduplication. |
+| `dryRun`            | Boolean                                                                                         |
+| `sensitiveFields`   | Array of JSON Pointer strings starting with `/`, using `~0` and `~1` for escapes                |
+
+For declarative REST bindings, pair GET with a read policy and POST, PUT, PATCH or DELETE with a write policy. The unified invocation endpoint uses POST for both modes. If supplied, `inputSchema` must be an object schema. An omitted schema in the default HTTP format accepts object input.
+
+Upgrade the gateway first. Add explicit read policies to legacy entries and correct invalid write fields before upgrading clients. The SDK ignores older catalog caches that may have silently converted invalid policies to reads.
+
 ### Catalog consistency
 
 Tool names must be unique within one remote response. A remote tool takes precedence over a local tool with the same name. A forced refresh can use conditional GET. If that request fails, the error reaches the caller. Ordinary reads may reuse a stale snapshot on a retryable network or API error when `staleOnError` is enabled. The snapshot carries `offlineError` for that read only. A miss after failed revalidation reports the upstream failure. A miss in a still-fresh cached snapshot triggers one conditional lookup in `get`, `describe` or dispatch.
@@ -87,7 +104,7 @@ The current cache namespace starts cold after an upgrade. Earlier catalog snapsh
   }
   ```
 - Dynamic enforcement error responses (gateway authoritative):
-  - `401`: expired/invalid token (triggers singleflight refresh on CLI / Local MCP; returned to client on Remote MCP).
+  - `401` indicates an expired or invalid token. CLI and local MCP allow one refresh for discovery, reads and previews. [Committed writes require explicit replay support](operations.md#retrying-after-a-401). Returning `retryable: false` at the top level or in `error` disables this retry. Remote MCP leaves credential renewal to the caller.
   - `403` with `{ "subtype": "tool_disabled", "message": "..." }`: admin disabled this tool for the account; client invalidates cached catalog immediately.
   - `409` with `{ "subtype": "catalog_outdated", "message": "..." }`: tool schema changed; client invalidates cached catalog.
   - `409` with `{ "subtype": "idempotency_conflict" }` means a prior operation used this key for different input. Automatic retries cannot resolve it.

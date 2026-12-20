@@ -74,7 +74,7 @@ export function defineTool<
 
   const descriptor = localDescriptor(options, {
     inputSchema,
-    policy: options.policy ?? { mode: "read" },
+    policy: options.policy === undefined ? { mode: "read" } : options.policy,
   });
 
   return {

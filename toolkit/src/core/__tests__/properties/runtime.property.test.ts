@@ -215,7 +215,7 @@ it("a warm catalog miss refreshes at most once, a cold miss never repeats, and r
           reads++;
           return Response.json({
             version: String(reads),
-            tools: [{ name, description: "remote" }],
+            tools: [{ name, description: "remote", policy: { mode: "read" } }],
           });
         },
       }),
@@ -236,7 +236,7 @@ it("R11: describe and invoke revalidate a cached miss once and never repeat a co
     for (const warm of [true, false]) {
       for (const present of [true, false]) {
         let reads = 0;
-        let tools: { name: string }[] = [];
+        let tools: { name: string; policy: ToolPolicy }[] = [];
         const runtime = createRuntime({
           catalog: createHttpCatalog({
             baseUrl,
@@ -249,7 +249,7 @@ it("R11: describe and invoke revalidate a cached miss once and never repeat a co
           },
         });
         if (warm) await runtime.listTools();
-        if (present) tools = [{ name: "added" }];
+        if (present) tools = [{ name: "added", policy: { mode: "read" } }];
         if (action === "invoke") {
           const result = await runtime.invoke({ tool: "added" });
           if (present) expect(result).toMatchObject({ ok: true, data: { name: "added" } });
@@ -285,7 +285,8 @@ it("P5: a failed revalidation serves known tools but never retries a stale miss 
           baseUrl,
           ttlMs: 0,
           fetch: async () => {
-            if (++reads === 1) return Response.json({ tools: [{ name: "known" }] });
+            if (++reads === 1)
+              return Response.json({ tools: [{ name: "known", policy: { mode: "read" } }] });
             return new Response(null, { status: reads % 2 === 0 ? 401 : status });
           },
         }),
@@ -362,7 +363,13 @@ it("REST sends every non-path filter exactly once, preserves raw data siblings a
         fetch: async () =>
           Response.json({
             version: "v1",
-            tools: [{ name: "orders.item", http: { method, path: "/orders/{id}", payload } }],
+            tools: [
+              {
+                name: "orders.item",
+                policy: { mode: method === "GET" ? "read" : "write" },
+                http: { method, path: "/orders/{id}", payload },
+              },
+            ],
           }),
       }),
       fetch: async (url, init) => {
@@ -396,7 +403,7 @@ it("REST sends every non-path filter exactly once, preserves raw data siblings a
   });
 });
 
-it("only 401 may replay an operation, at most once, with hooks observing the final attempt", async () => {
+it("only 401 may replay an opted-in write, at most once, with hooks observing both attempts", async () => {
   for (const code of [undefined, 400, 401, 403, 503]) {
     for (const succeedsOnRetry of [false, true]) {
       let refreshes = 0;
@@ -415,7 +422,7 @@ it("only 401 may replay an operation, at most once, with hooks observing the fin
           defineTool({
             name: "update",
             description: "update",
-            policy: { mode: "write" },
+            policy: { mode: "write", idempotency: "required", retryOn401: true },
             run(ctx) {
               attempts.push(ctx.auth!.token);
               if (attempts.length > 1 && succeedsOnRetry) return { data: null };
@@ -438,12 +445,15 @@ it("only 401 may replay an operation, at most once, with hooks observing the fin
           },
         ],
       });
-      const result = await runtime.invoke({ tool: "update" });
+      const result = await runtime.invoke({ tool: "update", idempotencyKey: "key" });
       const success = code === 401 && succeedsOnRetry;
       expect(attempts).toEqual(code === 401 ? ["first", "second"] : ["first"]);
       expect(refreshes).toBe(Number(code === 401));
       expect(result.ok).toBe(success);
-      expect(events).toEqual(["start:first", (success ? "success:" : "error:") + attempts.at(-1)]);
+      expect(events).toEqual([
+        ...attempts.map((token) => "start:" + token),
+        (success ? "success:" : "error:") + attempts.at(-1),
+      ]);
     }
   }
 });
@@ -462,7 +472,8 @@ it("cancelling before dispatch prevents both local and custom remote execution",
         ? undefined
         : createHttpCatalog({
             baseUrl,
-            fetch: async () => Response.json({ tools: [{ name: "query" }] }),
+            fetch: async () =>
+              Response.json({ tools: [{ name: "query", policy: { mode: "read" } }] }),
           }),
       invoker: { invoke: run },
       plugins: [
@@ -580,7 +591,9 @@ it("an HTTP catalog supplies gateway defaults while explicit invocation settings
     const transport = (label: string) => async (url: string | URL | Request) => {
       calls.push(label + " " + url);
       return Response.json(
-        String(url).endsWith("/v1/tools") ? { tools: [{ name: "ping" }] } : { data: { ok: true } },
+        String(url).endsWith("/v1/tools")
+          ? { tools: [{ name: "ping", policy: { mode: "read" } }] }
+          : { data: { ok: true } },
       );
     };
     const override = rng.bool();

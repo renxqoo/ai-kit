@@ -196,7 +196,10 @@ describe("@myriosx/toolkit/cli — Property Tests for Routing, Coercion, & Outpu
       const runtime = createRuntime({
         catalog: createHttpCatalog({
           baseUrl: "https://gateway.example",
-          fetch: async () => Response.json({ tools: [{ name: "batch.list", inputSchema }] }),
+          fetch: async () =>
+            Response.json({
+              tools: [{ name: "batch.list", inputSchema, policy: { mode: "read" } }],
+            }),
         }),
         invoker: {
           async invoke(_tool, input) {
@@ -382,6 +385,7 @@ describe("@myriosx/toolkit/cli — Property Tests for Routing, Coercion, & Outpu
     for (const literal of ["const", "enum"]) {
       const tools = values.map((value, i) => ({
         name: "lookup.v" + i,
+        policy: { mode: "read" },
         inputSchema: { properties: { code: { [literal]: literal === "const" ? value : [value] } } },
       }));
       const runtime = createRuntime({
@@ -422,7 +426,10 @@ describe("@myriosx/toolkit/cli — Property Tests for Routing, Coercion, & Outpu
       const runtime = createRuntime({
         catalog: createHttpCatalog({
           baseUrl: "https://gateway.example",
-          fetch: async () => Response.json({ tools: [{ name: "orders.list", inputSchema }] }),
+          fetch: async () =>
+            Response.json({
+              tools: [{ name: "orders.list", inputSchema, policy: { mode: "read" } }],
+            }),
         }),
         invoker: {
           async invoke(_, input) {

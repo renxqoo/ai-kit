@@ -49,7 +49,7 @@ A provider with a changing tool list implements `CatalogProvider` and `RemoteInv
 
 ## Discovery and execution
 
-The CLI and MCP adapters translate inputs and render results. They pass the selected descriptor, catalog version and any offline error to the runtime. The runtime validates the business input, checks write controls, runs hooks and chooses a local handler or a gateway invocation. Each catalog operation can retry once on a 401. Execution has its own single retry and checks cancellation before every attempt.
+The CLI and MCP adapters translate inputs and render results. They pass the selected descriptor, catalog version and any offline error to the runtime. The runtime validates the business input, checks write controls, runs hooks and chooses a local handler or a gateway invocation. Each catalog operation can retry once on a 401. Execution checks cancellation and authorization on every attempt. [Write retries](operations.md#retrying-after-a-401) require explicit provider support and a mandatory idempotency key.
 
 - `selectFromCatalog` owns the decision to revalidate a missing route. An ordinary cache hit can trigger one forced read on a miss. A fresh result ends lookup. After a failed revalidation a stale list can still supply known tools. A missing entry propagates the original error.
 - The CLI returns exit code 3 when a required login is missing. Group help, command routing and MCP discovery can opt into `allowOffline`. When no usable remote snapshot exists, the fallback lists only local tools explicitly marked `requireAuth: false`. A rejected login leaves the diagnostic tool's identity empty. A network outage preserves a successfully resolved identity.

@@ -95,7 +95,8 @@ it("gateway openWorld is independent of dispatch location in direct and meta dis
     const runtime = createRuntime({
       catalog: createHttpCatalog({
         baseUrl: "https://gateway.example",
-        fetch: async () => Response.json({ tools: [{ name: "compute", openWorld }] }),
+        fetch: async () =>
+          Response.json({ tools: [{ name: "compute", openWorld, policy: { mode: "read" } }] }),
       }),
     });
     const mcp = createHttpMcpHandler({ ...app, runtime, mode: "direct" });
@@ -407,7 +408,8 @@ it("R3b: read tools reject previews without dispatching in every exposure mode",
     const runtime = createRuntime({
       catalog: createHttpCatalog({
         baseUrl: "https://gateway.example",
-        fetch: async () => Response.json({ tools: [{ name: "docs.read" }] }),
+        fetch: async () =>
+          Response.json({ tools: [{ name: "docs.read", policy: { mode: "read" } }] }),
       }),
       invoker: {
         async invoke(tool) {
@@ -734,9 +736,9 @@ it("adaptive meta calls use one snapshot for mode, descriptor and invocation ver
         ttlMs: state === "cold" || state === "absent" ? 0 : 60_000,
         fetch: async () => {
           const version = "v" + ++lookups;
-          const tools = [{ name: "always", description: version }];
+          const tools = [{ name: "always", description: version, policy: { mode: "read" } }];
           if (!state.includes("absent") && !(state === "new" && lookups === 1)) {
-            tools.push({ name: "test", description: version });
+            tools.push({ name: "test", description: version, policy: { mode: "read" } });
           }
           return Response.json({ version, tools });
         },
@@ -771,7 +773,11 @@ it("adaptive meta calls use one snapshot for mode, descriptor and invocation ver
             state === "new" ? [] : [{ name: "test", description: version, mode: "read" }],
           );
         } else if (method === "describe_tool") {
-          expect(res.data).toMatchObject({ name: "test", description: version });
+          expect(res.data).toMatchObject({
+            name: "test",
+            description: version,
+            policy: { mode: "read" },
+          });
         } else {
           expect(res.data).toEqual({ description: version, version });
         }
@@ -969,4 +975,37 @@ it("HTTP MCP direct and meta dispatch preserve service-specific routing, inputs 
       await mcp.close();
     }
   }
+});
+
+it("direct and meta calls reject malformed gateway policies before dispatch", async () => {
+  let commits = 0;
+  const runtime = createRuntime({
+    catalog: createHttpCatalog({
+      baseUrl: "https://gateway.example",
+      fetch: async () =>
+        Response.json({
+          tools: [{ name: "save", policy: { mode: "writ", confirmation: "required" } }],
+        }),
+    }),
+    invoker: {
+      async invoke() {
+        commits++;
+        return { data: null };
+      },
+    },
+  });
+  for (const mode of ["direct", "meta"] as const) {
+    const mcp = createHttpMcpHandler({ ...app, runtime, mode });
+    try {
+      expect(await list(mcp)).toBeUndefined();
+      const result =
+        mode === "direct"
+          ? await call(mcp, "save")
+          : await call(mcp, "invoke_tool", { name: "save" });
+      expect(result.error?.subtype).toBe("invalid_catalog_response");
+    } finally {
+      await mcp.close();
+    }
+  }
+  expect(commits).toBe(0);
 });

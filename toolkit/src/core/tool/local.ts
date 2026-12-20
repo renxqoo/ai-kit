@@ -1,5 +1,5 @@
 import { InternalError } from "../errors/index.js";
-import { assertSafeIdempotencyHeader, assertValidToolName, deriveToolGroup } from "./contract.js";
+import { assertToolPolicy, assertValidToolName, deriveToolGroup } from "./contract.js";
 import { isPlainRecord, schemasAtValue } from "./validate.js";
 import type { ToolDescriptor } from "./types.js";
 
@@ -27,9 +27,7 @@ export function localDescriptor(
   }: Pick<ToolDescriptor, "inputSchema" | "policy" | "openWorld"> & { name?: string },
 ): ToolDescriptor {
   assertValidToolName(name);
-  if (policy.mode === "write" && policy.idempotencyHeader) {
-    assertSafeIdempotencyHeader(policy.idempotencyHeader);
-  }
+  assertToolPolicy(policy, name);
   if (options.positionalArgs?.length) {
     const schemas = [...schemasAtValue(inputSchema, inputSchema, false)];
     for (const field of options.positionalArgs) {
@@ -51,7 +49,7 @@ export function localDescriptor(
     ...(group ? { group } : {}),
     description: options.description ?? name,
     inputSchema,
-    policy,
+    policy: Object.freeze({ ...policy }),
     source: "local" as const,
     ...(openWorld !== undefined ? { openWorld } : {}),
     ...(options.examples ? { examples: options.examples } : {}),

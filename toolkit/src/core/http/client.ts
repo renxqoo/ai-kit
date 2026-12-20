@@ -343,6 +343,9 @@ export function classifyHttpError(response: ToolHttpResponse): Error {
       subtype: subtype ?? "unauthenticated",
       code: 401,
       message,
+      ...(payload?.retryable === false || nestedError?.retryable === false
+        ? { retryable: false }
+        : {}),
       hint: hint ?? "Authenticate or refresh credentials and retry",
       ...(details ? { details } : {}),
     });

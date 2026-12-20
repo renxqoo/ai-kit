@@ -37,6 +37,8 @@ export interface WritePolicy {
   confirmation?: "required" | "none";
   idempotency?: "required" | "optional";
   idempotencyHeader?: string;
+  /** Opt in only when the provider deduplicates every side effect by the required key. */
+  retryOn401?: boolean;
   dryRun?: boolean;
   sensitiveFields?: readonly `/${string}`[];
 }

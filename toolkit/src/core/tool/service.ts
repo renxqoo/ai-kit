@@ -53,12 +53,6 @@ export function defineService<const Operation extends ServiceOperation>(
         message: `Service operation "${name}" requires a JSON object schema`,
       });
     }
-    if (policy?.mode !== "read" && policy?.mode !== "write") {
-      throw new InternalError({
-        subtype: "invalid_policy",
-        message: `Service operation "${name}" requires an explicit read or write policy`,
-      });
-    }
     return {
       descriptor: localDescriptor(operation, {
         name,

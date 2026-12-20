@@ -27,7 +27,8 @@ export function createCatalogCache(
 ) {
   const store = shared ?? createLruCacheStore(256);
   const markers = store.revisions ?? store;
-  const gateway = "catalog:v2:" + digest(base, path);
+  // Earlier snapshots may have silently normalized invalid write policies to reads.
+  const gateway = "catalog:v3:" + digest(base, path);
   const initializing = createSingleflight<void>("Catalog cache initialization cancelled");
 
   // The local clock fences outstanding reads synchronously, even before a shared
