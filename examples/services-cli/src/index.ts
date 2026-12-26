@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import { stdioMcp } from "@myriosx/toolkit/mcp/cli";
 import { join } from "node:path";
 import { createCli, defineTask, defineTool, resolveOutcome } from "@myriosx/toolkit/cli";
 import { PolicyError } from "@myriosx/toolkit/core/errors";
@@ -83,6 +84,7 @@ const tools = [
 ];
 
 await createCli({
+  mcp: stdioMcp(),
   name: "services",
   version: "0.1.0",
   description: "Local text utilities and simulated services. No external requests.",

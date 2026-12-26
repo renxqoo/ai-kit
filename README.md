@@ -12,6 +12,51 @@ bun run services text hex "Hello"
 bun run services mcp config
 ```
 
+## Try MCP
+
+Run `bun run services mcp test` to launch a local stdio server and check tool discovery. See the [MCP guide](docs/mcp.md) for a runnable client and server, desktop configuration, importing existing MCP tools, live multi-server catalogs, resources, prompts and load testing.
+
+## Use an existing API without writing code
+
+From this checkout, import a local OpenAPI document with operation IDs and a concrete server URL. Use `init --base-url <url>` to supply the server yourself.
+
+```sh
+bun run ai-kit init
+bun run ai-kit add ./openapi.yaml
+bun run ai-kit tools
+bun run ai-kit doctor
+```
+
+For protected APIs, supply `init --base-url <url>` and [configure project login](docs/cli.md#project-login). Run `bun run ai-kit auth login` and `bun run ai-kit auth status`. The CLI and local MCP server share saved sessions and the active account.
+
+Run `bun run ai-kit mcp test` to check the configured APIs over stdio. Use `bun run ai-kit mcp config --client codex` to print the client settings. [Start an MCP project without writing code](docs/cli.md#run-the-project-as-an-mcp-server).
+
+For `GET /users/{id}`, try `bun run ai-kit users get 42 --json`. The [CLI guide](docs/cli.md) covers `defineResource`, JSON and YAML configuration, environments, completion, output formats and batch writes.
+
+## Start a service CLI
+
+Use `--cli-only` for a standalone command line that calls your service directly. Choose `http` for REST endpoints, `openapi` for a JSON or YAML API document, or `sdk` for a function or client library. From a checkout, generate a project in a new directory.
+
+```sh
+bun run create my-cli --template http --cli-only
+cd my-cli
+bun install
+bun run mock
+```
+
+Keep the local API running. In a second terminal inside `my-cli`, run the following commands.
+
+```sh
+bun cli.mjs users get 42 --json
+bun cli.mjs users get --help
+```
+
+The first command sends `GET /users/42` directly to the API. To use your own service, set `API_BASE` and edit the operations in `cli.mjs`. The `openapi` template runs the same calls. Replace its `openapi.json` and edit the selected operation IDs in `cli.mjs`. The offline `sdk` template needs only `bun install` and `bun cli.mjs text hex Hello --json`.
+
+The `--cli-only` starter installs the SDK and its ordinary dependencies. It leaves out the MCP SDK and the JSONC and TOML parsers. The generated CLI imports `@myriosx/toolkit/cli` and talks directly to the API. Omit `--cli-only` to have the generator install the MCP peers and wire up `bun cli.mjs mcp`. The repository itself includes MCP dependencies for development and integration tests.
+
+Projects generated from the checkout use a local file dependency on `toolkit`. The npm package also includes the `create-ai-kit` executable for projects using a published package. [See the binding and policy options](docs/operations.md#bind-rest-endpoints).
+
 ## Install or update a CLI
 
 If your team gave you a release, choose the archive for your operating system and CPU. Unpack it in a temporary folder. For example, the offline demo on an Apple Silicon Mac runs with the following commands.
@@ -31,7 +76,7 @@ The installer defaults to `~/.local/bin`. If you see a PATH hint, run the printe
 
 To update, unpack the new archive separately and run its `--install` command again. Use the same `--dir <path>` if you chose a custom directory. The installer uses the file you selected, including older versions. It preserves the login store, skips identical builds and refuses to replace an unrelated or modified executable. It never edits your shell profile.
 
-Run `mcp config` **from the installed copy** to print an importable `mcpServers` object with an absolute path. Merge that entry into your MCP client settings. The output contains no account credentials. For a gateway CLI, log in using the same OS account as the client. If your gateway depends on environment settings, provide them in the client as well.
+Run `mcp config` **from the installed copy** to print an importable `mcpServers` object with an absolute path. Merge that entry into your MCP client settings or use `mcp install --client codex` to manage the Codex entry directly. The output contains no account credentials. For a gateway CLI, log in using the same OS account as the client. If your gateway depends on environment settings, provide them in the client as well.
 
 ## Try it locally
 
@@ -61,7 +106,9 @@ bun examples/static-cli/src/index.ts notes create --title Weekend --body "Visit 
 
 ## Connect a service
 
-Use `defineTool` for typed functions, `defineService` for a set of existing JSON Schema operations, or `defineTask` for background jobs. Combine the returned tools in a single app. For changing catalogs, supply a custom catalog and invoker. [See the integration guide](docs/operations.md).
+Try the [user CRUD example](examples/users-cli/README.md) to call REST endpoints directly from the CLI. Start `bun run users:mock` in one terminal and run `bun run users get 42 --json` in another. The example covers cursor pagination, partial updates, write previews and confirmation.
+
+Use `defineHttpService` for REST endpoints, `fromOpenAPI` for selected operations from an API document, `defineTool` for typed functions, `defineService` for existing JSON Schema operations, or `defineTask` for background jobs. Combine the returned tools in a single app. For changing catalogs, supply a custom catalog and invoker. [See the integration guide](docs/operations.md).
 
 The [service integration example](examples/services-cli/README.md) calls a local library and uses fixtures for CMS publication, an image request, a video task and a SaaS export. Each integration owns its response format. The shared SDK supplies [explicit results, polling, cancellation, write receipts and audit hooks](docs/operations.md).
 
@@ -119,7 +166,7 @@ await createGatewayCli({
 
 Replace the URL and client ID with your provider's settings. The gateway defaults to acting as both issuer and resource. Set `oauth.issuer` for a separate identity provider. If your provider supports dynamic registration, you can omit the client ID and run `company auth register` before `company auth login`. Local state lives under `~/.ai-kit/cli-<name>` unless you pass `stateDir` or a transactional `store`. Add `tools` for hybrid mode.
 
-Both shortcuts expose `app.runtime`, use version `0.0.0` when omitted, and load stdio MCP on the `mcp` command. Set `mcp: false` to disable it. Existing `createCli({ name, runtime })` callers can enable it with `mcp: true` or supply `startStdioMcp`.
+Both shortcuts expose `app.runtime` and use version `0.0.0` when omitted. Programmatic CLIs are CLI-only by default. To enable stdio, [install the MCP peers](docs/mcp.md#enable-mcp-in-a-cli), import `stdioMcp` from `@myriosx/toolkit/mcp/cli` and set `mcp: stdioMcp()`. The separate `@myriosx/toolkit/mcp` entry provides the client and server APIs.
 
 ## Common tasks
 
@@ -135,11 +182,15 @@ Use a positional argument or its named flag once. Repeat array flags in order. F
 
 For read tools that declare a string `nextToken` and return paginated arrays, `--all` follows up to 50 pages. Use `--all=N` for a limit from 1 to 100. If `meta.pagination.complete` is false, continue with the same filters and `--next-token`. A tool's own `--all` field takes precedence. See the [interactive demo](examples/full-e2e-demo/README.md) for a working gateway.
 
+## Deploy a remote MCP service
+
+Follow the [production guide](docs/production.md) to check configuration offline, set per-process limits, collect metrics and test recovery. Run `bun run verify:production` for the local concurrent upload test or `bun run bench:uploads` for a [throughput and memory comparison](docs/production.md#measure-upload-capacity) at 32, 128 and 512 callers, including a run with 512 different files. See [Ajv input validation](docs/operations.md#input-validation) for the supported schema contract.
+
 ## Workspace Packages
 
 | Package                                                          | Role                                                                                                                                                                   |
 | ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`toolkit/src/core`](toolkit/src/core) (`@myriosx/toolkit/core`) | Stateless tool runtime, Zod/JSON Schema validation, WritePolicy, HTTP client, OAuth 2.1 (RFC 8414/8628/7591/8707/9728/7009), and ETag dynamic catalog                  |
+| [`toolkit/src/core`](toolkit/src/core) (`@myriosx/toolkit/core`) | Stateless tool runtime, Ajv 2020-12 validation and Zod transforms, WritePolicy, HTTP client, OAuth 2.1 (RFC 8414/8628/7591/8707/9728/7009), and ETag dynamic catalog   |
 | [`toolkit/src/cli`](toolkit/src/cli) (`@myriosx/toolkit/cli`)    | Thin agent-native CLI adapter (`auth`, `tools`, `describe`, `mcp`, arbitrary-depth routing, JSON envelopes, deterministic exit codes)                                  |
 | [`toolkit/src/mcp`](toolkit/src/mcp) (`@myriosx/toolkit/mcp`)    | Local `stdio` MCP and multi-tenant Remote Streamable HTTP MCP (`Bun.serve`), Adaptive Direct / Meta-Tool modes (`<= 25` direct + `list_changed`, `> 25` 3 meta-tools)  |
 | [`examples/`](examples)                                          | [Service integrations](examples/services-cli/README.md), `full-e2e-demo`, `static-cli`, `gateway-cli`, `remote-mcp-server` and [`ops-cli`](examples/ops-cli/README.md) |
@@ -172,7 +223,7 @@ bun run verify:npm   # Install it in a temporary project and run a typed consume
 bun run release:npm  # Run workspace checks and rehearse publication
 ```
 
-The rehearsal uses `npm publish --dry-run --offline`. Installing dependencies may require network access. The consumer imports all public entries on Node and Bun. File locking, browser login and standalone builds require Bun.
+The rehearsal uses `npm publish --dry-run --offline`. Installing dependencies may require network access. The consumer imports all public entries on Node and Bun. Project login and browser callbacks run on Bun and Node with built-in SQLite. Use Bun for the system keychain and standalone builds.
 
 Before uploading, sign in with `npm login` and verify that `npm whoami` identifies a publisher for `@myriosx`. Run `bun run release:npm --publish` to publish `@myriosx/toolkit`. A retry skips a version with identical contents. If the published archive differs, increment the version before retrying.
 

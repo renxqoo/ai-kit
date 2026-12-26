@@ -2,6 +2,7 @@ import type { AuthResolver } from "../auth/types.js";
 import type { CatalogProvider } from "../catalog/types.js";
 import type { AiKitError } from "../errors/index.js";
 import type { TaskProgress } from "../tool/outcome.js";
+import type { HttpObservation } from "../http/client.js";
 import type { ToolHttpRequest } from "../http/types.js";
 import type {
   AnyLocalTool,
@@ -15,6 +16,7 @@ import type {
 } from "../tool/types.js";
 
 export interface InvokeRequest {
+  onHttp?: (event: HttpObservation) => void;
   onProgress?: (event: TaskProgress) => void;
   tool: string;
   input?: Record<string, unknown>;
@@ -67,6 +69,8 @@ export interface InvocationRecord {
   readonly dryRun: boolean;
   readonly startedAt: string;
   readonly durationMs: number;
+  /** Dispatches including read retries and replays after refreshing credentials. */
+  readonly attempts: number;
   readonly ok: boolean;
   readonly error?: Pick<AiKitError, "category" | "subtype">;
 }
@@ -93,6 +97,12 @@ export interface RuntimePlugin {
 export interface CreateRuntimeOptions {
   baseUrl?: string;
   timeoutMs?: number;
+  /** Concurrent invocations per runtime. Defaults to 512. */
+  maxConcurrentInvocations?: number;
+  /** UTF-8 JSON input bytes, excluding local file contents. Defaults to 24 MiB. */
+  maxInputBytes?: number;
+  /** Outbound HTTP body, including all parts. Defaults to 256 MiB. */
+  maxRequestBytes?: number;
   maxResponseBytes?: number;
   fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
   tools?: readonly AnyLocalTool[];

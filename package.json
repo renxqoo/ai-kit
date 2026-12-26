@@ -7,19 +7,30 @@
     "examples/*"
   ],
   "scripts": {
+    "ai-kit": "bun toolkit/src/ai-kit.ts",
+    "create": "bun toolkit/src/create.ts",
     "package:cli": "bun scripts/package-cli.ts",
     "cli": "bun examples/full-e2e-demo/src/cli.ts",
     "server": "bun examples/full-e2e-demo/src/server.ts",
     "demo": "bun examples/full-e2e-demo/src/demo.ts",
     "ops": "bun examples/ops-cli/src/index.ts",
     "services": "bun examples/services-cli/src/index.ts",
+    "users": "bun examples/users-cli/src/index.ts",
+    "users:mock": "bun examples/users-cli/src/mock.ts",
     "verify": "bun check && bun lint && bun fmt --check && bun test",
     "fmt:check": "bun fmt --check",
     "pack:npm": "bun scripts/npm.ts pack",
+    "check:production": "bun examples/remote-mcp-server/src/index.ts --check-config",
+    "bench:mcp": "BUN_CONFIG_MAX_HTTP_REQUESTS=768 bun scripts/bench-mcp.ts",
+    "bench:uploads": "BUN_CONFIG_MAX_HTTP_REQUESTS=768 SOAK_UPLOADS=2048 bun scripts/verify-production.ts --bench",
+    "verify:production": "bun scripts/verify-production.ts",
     "verify:npm": "bun scripts/npm.ts verify",
     "release:npm": "bun run verify && bun scripts/npm.ts release"
   },
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "jsonc-parser": "^3.3.1",
+    "smol-toml": "^1.9.1",
     "@types/bun": "latest",
     "typescript": "6.0.3",
     "zod": "^4.0.0"

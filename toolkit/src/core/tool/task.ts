@@ -1,6 +1,6 @@
 import * as z from "zod";
 import { InternalError, NetworkError, ValidationError } from "../errors/index.js";
-import { sleepAbortable } from "../store/concurrency.js";
+import { observer, sleepAbortable } from "../store/concurrency.js";
 import { assertValidToolName } from "./contract.js";
 import { duration, withDeadline } from "./deadline.js";
 import { defineTool, type DefineToolOptions } from "./define.js";
@@ -61,7 +61,7 @@ export async function waitForTask<T extends StructuredData = StructuredData>(
   const timeoutMs = duration(options.timeoutMs ?? 60_000, "timeoutMs");
   const intervalMs = duration(options.intervalMs ?? 1_000, "intervalMs");
   return withDeadline(waitLimit(id, timeoutMs), signal, (stopped) =>
-    poll(id, stopped, status.bind(options), intervalMs, onProgress?.bind(options)),
+    poll(id, stopped, status.bind(options), intervalMs, observer(onProgress?.bind(options))),
   );
 }
 
@@ -85,7 +85,7 @@ async function poll<T extends StructuredData>(
         state: task.state,
         ...(task.progress !== undefined ? { progress: task.progress } : {}),
       };
-      onProgress?.(last);
+      onProgress?.({ ...last });
     }
     if (task.state === "succeeded") return resolveOutcome(task);
     await sleepAbortable(intervalMs, stopped);

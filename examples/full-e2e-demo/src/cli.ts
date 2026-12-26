@@ -14,9 +14,10 @@
  *   bun src/cli.ts orders refund --id ord-1001 --reason "duplicate" --yes
  *   bun src/cli.ts auth logout
  */
+import { stdioMcp } from "@myriosx/toolkit/mcp/cli";
 import { createGatewayCli, defineTool } from "@myriosx/toolkit/cli";
 
-export interface CreateDemoCliOptions {
+interface CreateDemoCliOptions {
   gatewayUrl: string;
   stateDir: string;
   clientId?: string;
@@ -44,6 +45,7 @@ export function createDemoCli(options: CreateDemoCliOptions) {
   });
 
   const cli = createGatewayCli({
+    mcp: stdioMcp(),
     name: "acme",
     version: "0.1.0",
     description: "ai-kit 完整端到端示例 CLI（OAuth 2.1 登录 + 动态工具目录 + 本地 MCP）",

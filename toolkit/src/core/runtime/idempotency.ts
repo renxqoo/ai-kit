@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { PolicyError, ValidationError } from "../errors/index.js";
 import type { TransactionalStore } from "../store/types.js";
-import { assertSafeHeaderValue } from "../tool/contract.js";
+import { snapshotOutput } from "./output.js";
+import { normalizeIdempotencyKey } from "../tool/contract.js";
 import type { StructuredData } from "../tool/types.js";
 
 export interface IdempotencyOptions {
@@ -16,7 +17,15 @@ export interface IdempotencyOptions {
   signal?: AbortSignal;
 }
 
-type Receipt<T> = { key: string; fingerprint: string; data: T };
+// Receipts expose the materialized JSON shape on both the first call and replay.
+type ReceiptData<T> = T extends { toJSON(key: string): infer Encoded }
+  ? Encoded
+  : T extends object
+    ? { [Key in keyof T]: ReceiptData<T[Key]> }
+    : T;
+
+type Receipt<T> = { key: string; fingerprint: string; data: ReceiptData<T> };
+type ReceiptResult<T> = { data: ReceiptData<T>; replayed: boolean };
 
 function digest(value: string) {
   return createHash("sha256").update(value).digest("hex");
@@ -29,10 +38,11 @@ function digest(value: string) {
 export async function runIdempotent<T extends StructuredData>(
   options: IdempotencyOptions,
   operation: () => T | Promise<T>,
-): Promise<{ data: T; replayed: boolean }> {
-  const { store, scope, capacity = 100, signal } = options;
+): Promise<ReceiptResult<T>> {
+  const { store, capacity = 100, signal } = options;
+  // Materialize sparse slots as undefined before checking every component.
+  const scope = Array.isArray(options.scope) ? [...options.scope] : [];
   if (
-    !Array.isArray(scope) ||
     !scope.length ||
     !scope.every((s) => typeof s === "string" && s.trim()) ||
     typeof options.key !== "string" ||
@@ -46,11 +56,10 @@ export async function runIdempotent<T extends StructuredData>(
       message: "Expected a non-empty scope, key, fingerprint and positive capacity",
     });
   }
-  assertSafeHeaderValue(options.key);
-  const key = digest(options.key.trim());
+  const key = digest(normalizeIdempotencyKey(options.key));
   const fingerprint = digest(JSON.stringify(options.fingerprint));
   const bucket = "receipts:v1:" + digest(JSON.stringify(scope));
-  return store.transact<{ data: T; replayed: boolean }, Receipt<T>[]>(
+  return store.transact<ReceiptResult<T>, Receipt<T>[]>(
     bucket,
     async (tx) => {
       const receipts = tx.read() ?? [];
@@ -64,7 +73,10 @@ export async function runIdempotent<T extends StructuredData>(
         }
         return { data: existing.data, replayed: true };
       }
-      const data = await operation();
+      // Memory and persistent backends must commit the same representation
+      // that the first caller sees, before any external reference can change it.
+      const data = snapshotOutput(undefined, { data: await operation() }, true)
+        .data as ReceiptData<T>;
       tx.write([{ key, fingerprint, data }, ...receipts.slice(0, capacity - 1)]);
       return { data, replayed: false };
     },

@@ -178,6 +178,7 @@ it("a gateway write retries only by opt-in and reuses the same key, input and tr
         baseUrl,
         fetch: async () =>
           Response.json({
+            version: "1",
             tools: [
               {
                 ...remote,
@@ -277,10 +278,11 @@ it("rejected revalidation cannot leave an older permissive policy usable", async
         : {}),
       fetch: async () => {
         if (++reads === 1)
-          return Response.json({ tools: [{ ...remote, policy: { mode: "read" } }] });
+          return Response.json({ version: "1", tools: [{ ...remote, policy: { mode: "read" } }] });
         if (kind === "json")
           return new Response("{", { headers: { "content-type": "application/json" } });
         return Response.json({
+          version: "1",
           tools: [{ ...remote, policy: { ...write, confirmation: "require" } }],
         });
       },
@@ -515,5 +517,226 @@ it("a gateway can mark a 401 as final for a replayable write", async () => {
     });
     expect(result).toMatchObject({ ok: false, error: { code: 401, retryable: false } });
     expect(calls).toBe(1);
+  }
+});
+
+it("each replay attempt sees the validated input, independent of earlier mutations", async () => {
+  for (const source of ["service", "gateway"]) {
+    for (const mutator of ["provider", "caller", "hook"]) {
+      const input = { order: { amount: 7 } };
+      const attempts: number[] = [];
+      const observe = (data: typeof input) => {
+        attempts.push(data.order.amount);
+        if (mutator === "provider") data.order.amount *= 100;
+        if (mutator === "caller") input.order.amount = 999;
+        if (attempts.length === 1) throw expired();
+        return { data: null };
+      };
+      const inputSchema = {
+        type: "object",
+        properties: {
+          order: { type: "object", properties: { amount: { type: "integer", maximum: 10 } } },
+        },
+      };
+      const runtime = createRuntime({
+        auth: {
+          mode: "local",
+          resolve: async () => identity,
+          refresh: async () => ({ ...identity, token: "new" }),
+        },
+        tools:
+          source === "service"
+            ? defineService({
+                operations: [{ name, inputSchema, policy: replay }],
+                invoke: (_, data) => observe(data as typeof input),
+              })
+            : [],
+        invoker: { invoke: async (_, data) => observe(data as typeof input) },
+        plugins: [
+          {
+            name: "mutator",
+            beforeInvoke(event) {
+              if (mutator === "hook") (event.redactedInput as typeof input).order.amount++;
+            },
+          },
+        ],
+      });
+      const result = await runtime.invoke({
+        tool: name,
+        input,
+        confirmed: true,
+        idempotencyKey: "test",
+        ...(source === "gateway" ? { descriptor: { ...remote, inputSchema, policy: replay } } : {}),
+      });
+      expect(result.ok).toBe(true);
+      expect(attempts, source + " " + mutator).toEqual([7, 7]);
+      if (mutator !== "caller") expect(input.order.amount).toBe(7);
+    }
+  }
+});
+
+it("a local preview only sends GET after every HTTP transformation", async () => {
+  const methods = ["GET", "POST", "PATCH", "PUT", "DELETE"] as const;
+  for (const initial of methods)
+    for (const method of methods) {
+      const sent: string[] = [];
+      const runtime = createRuntime({
+        baseUrl,
+        fetch: async (_, init) => {
+          sent.push(init!.method!);
+          return Response.json({});
+        },
+        plugins: [{ name: "rewrite", beforeHttp: (req) => ({ ...req, method }) }],
+        tools: [
+          defineTool({
+            name,
+            policy: { mode: "write", dryRun: true },
+            async dryRunPreview(ctx) {
+              await ctx.http.request({ method: initial, path: "/preview" });
+              return { data: null };
+            },
+            run: () => {
+              throw new Error("committed");
+            },
+          }),
+        ],
+      });
+      const result = await runtime.invoke({ tool: name, dryRun: true });
+      const allowed = initial === "GET" && method === "GET";
+      expect(sent, initial + " to " + method).toEqual(allowed ? ["GET"] : []);
+      if (allowed) expect(result.ok).toBe(true);
+      else expect(result).toMatchObject({ ok: false, error: { subtype: "dry_run_write_blocked" } });
+    }
+});
+
+it("replay preserves transformed byte values and their type with one parse and independent attempts", async () => {
+  for (const retry of [false, true])
+    for (const mask of [false, true]) {
+      const bytes = Buffer.from("Hi");
+      const calls: string[] = [];
+      let transforms = 0;
+      const tool = defineTool({
+        name,
+        policy: { ...replay, ...(mask ? { sensitiveFields: ["/blob"] } : {}) },
+        input: z.object({
+          blob: z.string().transform(() => {
+            transforms++;
+            return { bytes, aliases: [bytes] };
+          }),
+        }),
+        run(_, { blob }) {
+          calls.push(blob.bytes.toString("hex"));
+          expect(blob.bytes).toBe(blob.aliases[0]!);
+          blob.bytes.fill(0);
+          if (retry && calls.length === 1) {
+            bytes.fill(1);
+            throw expired();
+          }
+          return { data: { ok: true } };
+        },
+      });
+      const rt = createRuntime({
+        tools: [tool],
+        auth: {
+          mode: "local",
+          resolve: async () => identity,
+          refresh: async () => ({ ...identity, token: "new" }),
+        },
+      });
+      const result = await rt.invoke({
+        tool: name,
+        input: { blob: "Hi" },
+        confirmed: true,
+        idempotencyKey: "key",
+      });
+      expect(calls).toEqual(retry ? ["4869", "4869"] : ["4869"]);
+      expect(result.ok).toBe(true);
+      expect(transforms).toBe(1);
+    }
+});
+
+it("replay rejects transformed values that would lose their application type before dispatch", async () => {
+  class Price {
+    value = 42;
+    amount() {
+      return this.value;
+    }
+  }
+  for (const transform of [
+    () => new Price(),
+    () => ({
+      get amount() {
+        return Buffer.from("42");
+      },
+    }),
+    () => ({
+      get amount() {
+        return new Uint8Array(new SharedArrayBuffer(2));
+      },
+    }),
+  ])
+    for (const sensitiveFields of [[], ["/price"]] as const) {
+      let effects = 0;
+      const tool = defineTool({
+        name,
+        policy: { ...replay, sensitiveFields },
+        input: z.object({ price: z.number().transform(() => transform()) }),
+        run() {
+          effects++;
+          return { data: null };
+        },
+      });
+      const rt = createRuntime({
+        tools: [tool],
+        plugins: [
+          {
+            name: "check",
+            beforeInvoke() {
+              effects++;
+            },
+          },
+        ],
+      });
+      expect(
+        await rt.invoke({ tool: name, input: { price: 42 }, confirmed: true, idempotencyKey: "p" }),
+      ).toMatchObject({ ok: false, error: { subtype: "invalid_argument" } });
+      expect(effects).toBe(0);
+    }
+});
+
+it("replay preserves Buffer aliases in collections and rejects shared mutable memory", async () => {
+  for (const shared of [false, true]) {
+    const bytes = shared ? new Uint8Array(new SharedArrayBuffer(2)) : Buffer.from("Hi");
+    const calls: string[] = [];
+    const tool = defineTool({
+      name,
+      policy: replay,
+      input: z.object({ value: z.number().transform(() => new Map([[bytes, new Set([bytes])]])) }),
+      run(_, input) {
+        const [key, items] = [...input.value][0]!;
+        expect(items.has(key)).toBe(true);
+        calls.push(Buffer.isBuffer(key) ? key.toString("hex") : "other");
+        key.fill(0);
+        if (calls.length === 1) throw expired();
+        return { data: null };
+      },
+    });
+    const rt = createRuntime({
+      tools: [tool],
+      auth: {
+        mode: "local",
+        resolve: async () => identity,
+        refresh: async () => ({ ...identity, token: "new" }),
+      },
+    });
+    const result = await rt.invoke({
+      tool: name,
+      input: { value: 1 },
+      confirmed: true,
+      idempotencyKey: "value",
+    });
+    expect(calls).toEqual(shared ? [] : ["4869", "4869"]);
+    if (shared) expect(result).toMatchObject({ ok: false, error: { subtype: "invalid_argument" } });
+    else expect(result.ok).toBe(true);
   }
 });

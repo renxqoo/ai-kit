@@ -86,6 +86,93 @@ it("allOf, anyOf and oneOf follow their distinct truth tables across schema repr
     }
 });
 
+it("conditions select exactly one branch and negation inverts only a valid test", async () => {
+  const input = { flag: false };
+  const yes = { required: ["flag"] };
+  const no = { properties: { flag: { const: true } } };
+  for (const test of [true, false]) {
+    for (const condition of [test, test ? yes : no]) {
+      await check({ not: condition }, input, !test);
+      for (const then of [true, false, undefined]) {
+        for (const otherwise of [true, false, undefined]) {
+          const schema = {
+            $defs: { condition },
+            if: { $ref: "#/$defs/condition" },
+            then,
+            else: otherwise,
+          };
+          await check(schema, input, (test ? then : otherwise) ?? true);
+          await check({ then, else: otherwise }, input, true);
+          await check({ allOf: [{ if: condition }, { then, else: otherwise }] }, input, true);
+        }
+      }
+    }
+  }
+  for (const $ref of ["#", "#/$defs/missing"]) {
+    await check({ not: { $ref } }, input, false);
+    await check({ if: { $ref }, else: true }, input, false);
+    await check({ dependentSchemas: { flag: { $ref } } }, input, false);
+  }
+});
+
+it("object size and dependencies use field presence even for false, null or zero values", async () => {
+  const entries = [
+    ["enabled", false],
+    ["from", 0],
+    ["to", null],
+    ["note", ""],
+  ] as const;
+  for (let mask = 0; mask < 1 << entries.length; mask++) {
+    const fields = entries.filter((_, i) => mask & (1 << i));
+    const input = Object.fromEntries(fields);
+    await check(
+      { minProperties: 1, maxProperties: 3 },
+      input,
+      fields.length >= 1 && fields.length <= 3,
+    );
+    await check(
+      { dependentRequired: { enabled: ["from", "to"], note: ["to"] } },
+      input,
+      (!(mask & 1) || (mask & 6) === 6) && (!(mask & 8) || !!(mask & 4)),
+    );
+    await check(
+      {
+        $defs: { range: { required: ["from"], properties: { to: { type: "integer" } } } },
+        dependentSchemas: { enabled: { $ref: "#/$defs/range" }, note: false },
+      },
+      input,
+      !(mask & 8) && (!(mask & 1) || (mask & 6) === 2),
+    );
+  }
+});
+
+it("names and all matching field schemas apply before the additional property rule", async () => {
+  const schema = {
+    $defs: { score: { type: "integer", minimum: 0 } },
+    properties: { score1: { maximum: 2 }, title: true },
+    propertyNames: { pattern: "^[a-z]" },
+    patternProperties: {
+      "^score": { $ref: "#/$defs/score" },
+      "1$": { minimum: 1 },
+      "^blocked": false,
+    },
+  };
+  for (const extra of [false, { type: "string" }]) {
+    for (const key of ["score", "score1", "score11", "title", "blocked", "other", "Other"]) {
+      for (const value of [-1, 0, 1, 2, 3, "1"]) {
+        const valid = key.startsWith("score")
+          ? typeof value === "number" &&
+            value >= (key.endsWith("1") ? 1 : 0) &&
+            (key !== "score1" || value <= 2)
+          : key === "title" || (key === "other" && !!extra && typeof value === "string");
+        await check({ ...schema, additionalProperties: extra }, { [key]: value }, valid);
+      }
+    }
+  }
+  await check({ propertyNames: false }, {}, true);
+  await check({ propertyNames: false }, { "": 0 }, false);
+});
+
 it("enum and const compare JSON by value, independent of key order, with object-only tool roots", async () => {
   await forAll({ runs: 20, seed: 1504 }, async (rng) => {
     const pair = [rng.int(1, 99), rng.int(100, 199)];

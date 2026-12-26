@@ -4,23 +4,17 @@
  */
 import { createIntrospectionVerifier } from "@myriosx/toolkit/core/auth-bearer";
 import { createHttpCatalog } from "@myriosx/toolkit/core/catalog";
-import { createRuntime } from "@myriosx/toolkit/core/runtime";
+import { createRuntime, createRuntimeMetrics } from "@myriosx/toolkit/core/runtime";
 import { createLruCacheStore } from "@myriosx/toolkit/core/store";
-import { createHttpMcpHandler } from "@myriosx/toolkit/mcp";
+import { createHttpMcpHandler, serveMcp, type HttpMcpHandlerOptions } from "@myriosx/toolkit/mcp";
 
-const rawPort = process.env.PORT ?? "3000";
-const port = /^\d+$/.test(rawPort) ? Number(rawPort) : Number.NaN;
-if (!Number.isInteger(port) || port < 0 || port > 65535) {
-  throw new RangeError(`Invalid PORT "${rawPort}": expected integer 0..65535`);
-}
+import { readConfig } from "./config.js";
 
-const hostname = process.env.HOST ?? "127.0.0.1";
-const gatewayUrl = process.env.AI_KIT_GATEWAY_URL ?? "http://127.0.0.1:8787";
-const oauthIssuer = process.env.AI_KIT_OAUTH_ISSUER ?? gatewayUrl;
-const resourceUrl = process.env.AI_KIT_MCP_RESOURCE ?? `http://${hostname}:${port}/mcp`;
-const introspectionEndpoint =
-  process.env.AI_KIT_INTROSPECTION_URL ?? `${oauthIssuer.replace(/\/+$/, "")}/oauth/introspect`;
-const stateful = process.env.AI_KIT_MCP_STATEFUL === "true";
+const checking = import.meta.main && process.argv.includes("--check-config");
+const config = readConfig(process.env, checking || process.env.NODE_ENV === "production");
+const { hostname, port, metricsPort, gatewayUrl, oauthIssuer, resourceUrl, introspectionEndpoint } =
+  config;
+const metrics = createRuntimeMetrics();
 
 const catalog = createHttpCatalog({
   baseUrl: gatewayUrl,
@@ -28,13 +22,13 @@ const catalog = createHttpCatalog({
   ttlMs: 30_000,
 });
 
-const runtime = createRuntime({ catalog });
+const runtime = createRuntime({ catalog, ...config.runtime, plugins: [metrics] });
 
-const mcp = createHttpMcpHandler({
-  name: process.env.AI_KIT_APP_NAME ?? "company-mcp",
+const options: HttpMcpHandlerOptions = {
+  name: config.name,
   version: "0.1.0",
   runtime,
-  stateful,
+  ...config.mcp,
   mode: "adaptive",
   adaptiveThreshold: 25,
   oauth: {
@@ -43,28 +37,42 @@ const mcp = createHttpMcpHandler({
     scopesSupported: ["tools.read", "tools.write"],
     verifyBearer: createIntrospectionVerifier({
       introspectionEndpoint,
-      clientId: process.env.AI_KIT_CLIENT_ID,
-      clientSecret: process.env.AI_KIT_CLIENT_SECRET,
+      clientId: config.clientId,
+      clientSecret: config.clientSecret,
       expectedResource: resourceUrl,
     }),
   },
-});
+};
+const running =
+  import.meta.main && !checking ? await serveMcp({ ...options, hostname, port }) : undefined;
+const mcp = running ?? createHttpMcpHandler(options);
 
-if (import.meta.main) {
-  const server = Bun.serve({
-    hostname,
-    port,
-    fetch: (req) => mcp.fetch(req),
-  });
-  console.error(`Remote MCP listening on http://${server.hostname}:${server.port}/mcp`);
-
+if (checking) {
+  await mcp.close();
+  console.log("Production configuration validated offline");
+} else if (running) {
+  const monitor =
+    metricsPort === undefined
+      ? undefined
+      : Bun.serve({
+          hostname: "127.0.0.1",
+          port: metricsPort,
+          fetch(req) {
+            if (req.method !== "GET" || new URL(req.url).pathname !== "/metrics")
+              return new Response(null, { status: 404 });
+            return new Response(metrics.prometheus(), {
+              headers: { "content-type": "text/plain; version=0.0.4; charset=utf-8" },
+            });
+          },
+        });
+  if (monitor) console.error("Metrics listening on " + monitor.url.href + "metrics");
+  console.error("Remote MCP listening on " + running.url.href);
   const shutdown = async () => {
     await mcp.close();
-    await server.stop(true);
-    process.exit(0);
+    await monitor?.stop(true);
   };
   process.once("SIGINT", () => void shutdown());
   process.once("SIGTERM", () => void shutdown());
 }
 
-export { mcp, runtime };
+export { mcp, runtime, metrics };

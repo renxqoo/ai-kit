@@ -56,6 +56,8 @@ This document defines the HTTP and OAuth 2.1 contract expected by `@myriosx/tool
 }
 ```
 
+Every successful catalog response needs a nonblank string `version`. The SDK uses this value for invocation headers and search cursors. Missing versions and the former `catalogVersion` alias alone fail with `invalid_catalog_response`. Custom parsers must supply the same field.
+
 ### Tool policies
 
 Every tool in the HTTP catalog must supply `policy`. A read uses exactly `{ "mode": "read" }`. A write uses `"mode": "write"` and may declare the fields below. Extra policy fields and invalid values reject the entire response with `invalid_catalog_response`. This includes responses returned by a custom `parseResponse` callback. A rejected replacement invalidates the previous cached snapshot.
@@ -71,7 +73,7 @@ Every tool in the HTTP catalog must supply `policy`. A read uses exactly `{ "mod
 
 For declarative REST bindings, pair GET with a read policy and POST, PUT, PATCH or DELETE with a write policy. The unified invocation endpoint uses POST for both modes. If supplied, `inputSchema` must be an object schema. An omitted schema in the default HTTP format accepts object input.
 
-Upgrade the gateway first. Add explicit read policies to legacy entries and correct invalid write fields before upgrading clients. The SDK ignores older catalog caches that may have silently converted invalid policies to reads.
+Supply the required version and policy fields before upgrading clients. A new cache namespace forces a fresh catalog read.
 
 ### Catalog consistency
 
@@ -108,5 +110,7 @@ The current cache namespace starts cold after an upgrade. Earlier catalog snapsh
   - `403` with `{ "subtype": "tool_disabled", "message": "..." }`: admin disabled this tool for the account; client invalidates cached catalog immediately.
   - `409` with `{ "subtype": "catalog_outdated", "message": "..." }`: tool schema changed; client invalidates cached catalog.
   - `409` with `{ "subtype": "idempotency_conflict" }` means a prior operation used this key for different input. Automatic retries cannot resolve it.
+
+An exact gateway envelope contains `data` and optional `meta`. Its data must be an object, array or null and its metadata must be an object. A malformed envelope fails with a non-retryable `contract_violation`. A business object with additional fields retains all its fields. For any error status, a top-level or nested `retryable: false` also prevents stale catalog reuse.
 
 Gateways without a unified `/invoke` endpoint may supply an `http: { method, path, payload? }` binding per tool. GET bindings require query parameters. Declaring `payload: "body"` on GET rejects the catalog because the HTTP client cannot deliver those fields. A non-GET REST preview is computed locally and sends no mutation.

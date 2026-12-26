@@ -1,10 +1,10 @@
-import { InternalError, ValidationError } from "../errors/index.js";
 import type { ToolHttpResponse } from "../http/types.js";
 import { resolveOutcome, type ToolOutcome } from "../tool/outcome.js";
-import { hasControlChars, isStructuredData, validateRemoteHttpBinding } from "../tool/contract.js";
-import { redactSensitive } from "../tool/redact.js";
-import { isPlainRecord } from "../tool/validate.js";
+import { isStructuredData, validateRemoteHttpBinding } from "../tool/contract.js";
+import { invocationHeaders, prepareRest, restOutput } from "../tool/rest.js";
+import { isPlainRecord } from "../tool/json.js";
 import type { ToolDescriptor, ToolMeta, ToolOutput } from "../tool/types.js";
+import { outputViolation } from "./output.js";
 import type { RemoteInvokeContext, RemoteInvoker } from "./types.js";
 
 export interface GatewayInvokerOptions {
@@ -31,10 +31,7 @@ export function createGatewayInvoker(options: GatewayInvokerOptions = {}): Remot
       input: Record<string, unknown>,
       ctx: RemoteInvokeContext,
     ): Promise<ToolOutput> {
-      const headers: Record<string, string> = {
-        "x-trace-id": ctx.traceId,
-        "x-ai-kit-channel": ctx.channel,
-      };
+      const headers = invocationHeaders(ctx);
       if (ctx.catalogVersion) headers["x-catalog-version"] = ctx.catalogVersion;
       if (ctx.dryRun) headers["x-dry-run"] = "true";
 
@@ -62,90 +59,18 @@ async function invokeDeclarativeRest(
 ): Promise<ToolOutput> {
   // Always validate binding defensively even for custom CatalogProvider implementations.
   const binding = validateRemoteHttpBinding(tool.name, tool.http, tool.policy);
-  const consumed = new Set<string>();
-  const sensitive = tool.policy.mode === "write" ? tool.policy.sensitiveFields : undefined;
-  const sensitiveRootKeys = new Set(
-    (sensitive ?? [])
-      .filter((p) => p.startsWith("/") && !p.slice(1).includes("/"))
-      .map((p) => p.slice(1).replace(/~1/g, "/").replace(/~0/g, "~")),
+  const preview = ctx.dryRun && binding.method !== "GET";
+  const request = prepareRest(
+    tool.name,
+    binding,
+    input,
+    preview && tool.policy.mode === "write" ? (tool.policy.sensitiveFields ?? []) : undefined,
+    ctx.maxRequestBytes,
   );
-
-  const substitutePath = (redactSensitiveParams: boolean) =>
-    binding.path.replace(/\{([a-zA-Z0-9_.-]+)\}/g, (_match, key: string) => {
-      consumed.add(key);
-      const val = Object.hasOwn(input, key) ? input[key] : undefined;
-      if (val === undefined || val === null) {
-        throw new ValidationError({
-          subtype: "missing_path_param",
-          message: `Missing required path parameter "${key}" for tool "${tool.name}"`,
-          details: { param: key },
-        });
-      }
-      if (typeof val !== "string" && typeof val !== "number" && typeof val !== "boolean") {
-        throw new ValidationError({
-          subtype: "invalid_path_param",
-          message: `Path parameter "${key}" for tool "${tool.name}" must be a scalar value`,
-          details: { param: key },
-        });
-      }
-      const str = String(val);
-      if (
-        !str ||
-        str === "." ||
-        str === ".." ||
-        str.includes("/") ||
-        str.includes("\\") ||
-        hasControlChars(str)
-      ) {
-        throw new ValidationError({
-          subtype: "invalid_path_param",
-          message: `Invalid path parameter "${key}" for tool "${tool.name}"`,
-          details: { param: key },
-        });
-      }
-      if (
-        redactSensitiveParams &&
-        (sensitiveRootKeys.has(key) || (sensitive as readonly string[] | undefined)?.includes(""))
-      ) {
-        return "[REDACTED]";
-      }
-      return encodeURIComponent(str);
-    });
-
-  const path = substitutePath(false);
-
-  const rest: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(input)) {
-    if (!consumed.has(key)) rest[key] = value;
+  if (preview) {
+    return { data: { preview: request }, meta: buildMeta(undefined, ctx.catalogVersion, true) };
   }
-
-  const payloadMode =
-    binding.payload ?? (binding.method === "GET" || binding.method === "DELETE" ? "query" : "body");
-
-  // Never send a non-GET REST mutation during dry-run (raw REST endpoints ignore X-Dry-Run).
-  if (ctx.dryRun && binding.method !== "GET") {
-    return {
-      data: {
-        preview: {
-          method: binding.method,
-          path: sensitive?.length ? substitutePath(true) : path,
-          [payloadMode]: redactSensitive(rest, sensitive),
-        },
-      },
-      meta: buildMeta(undefined, ctx.catalogVersion, true),
-    };
-  }
-
-  const response = await ctx.http.request<unknown>({
-    method: binding.method,
-    path,
-    headers,
-    signal: ctx.signal,
-    ...(payloadMode === "query"
-      ? { query: Object.keys(rest).length > 0 ? rest : undefined }
-      : { body: rest }),
-  });
-
+  const response = await ctx.http.request({ ...request, headers, signal: ctx.signal });
   return remoteOutput(tool, response, ctx, mapResponse);
 }
 
@@ -156,60 +81,27 @@ function remoteOutput(
   mapResponse: GatewayInvokerOptions["mapResponse"],
 ) {
   const mapped = mapResponse?.(response, tool);
-  if (mapped !== undefined) {
-    const output = resolveOutcome(mapped);
-    return { data: output.data, meta: buildMeta(output.meta, ctx.catalogVersion, ctx.dryRun) };
-  }
-  // REST tool responses are raw business data. Only the gateway protocol unwraps envelopes.
-  return normalizeRemoteOutput(
-    tool.name,
-    response.data,
-    ctx.catalogVersion,
-    ctx.dryRun,
-    !tool.http,
-  );
+  const output =
+    mapped === undefined ? decodePayload(tool, response.data, ctx.dryRun) : resolveOutcome(mapped);
+  return { data: output.data, meta: buildMeta(output.meta, ctx.catalogVersion, ctx.dryRun) };
 }
 
-function normalizeRemoteOutput(
-  toolName: string,
-  payload: unknown,
-  catalogVersion: string | undefined,
-  dryRun: boolean,
-  unwrapEnvelope: boolean,
-): ToolOutput {
-  if (payload === undefined) {
-    return {
-      data: null,
-      meta: buildMeta(undefined, catalogVersion, dryRun),
-    };
-  }
-  if (unwrapEnvelope && isPlainRecord(payload) && Object.hasOwn(payload, "data")) {
-    const rawMeta = payload.meta;
-    const validMeta = rawMeta === undefined || isPlainRecord(rawMeta);
-    const onlyEnvelopeKeys = Object.keys(payload).every((k) => k === "data" || k === "meta");
-    if (onlyEnvelopeKeys && validMeta) {
-      if (!isStructuredData(payload.data)) {
-        throw new InternalError({
-          subtype: "contract_violation",
-          message: `Remote tool "${toolName}" returned non-structured data`,
-        });
-      }
-      return {
-        data: payload.data,
-        meta: buildMeta(rawMeta as ToolMeta | undefined, catalogVersion, dryRun),
-      };
+function decodePayload(tool: ToolDescriptor, payload: unknown, dryRun: boolean): ToolOutput {
+  // Only an exact gateway envelope carries toolkit metadata. A REST response
+  // or business object with other fields retains its own data and meta keys.
+  if (
+    !tool.http &&
+    isPlainRecord(payload) &&
+    Object.hasOwn(payload, "data") &&
+    Object.keys(payload).every((key) => key === "data" || key === "meta")
+  ) {
+    const { data, meta } = payload;
+    if (!isStructuredData(data) || (meta !== undefined && !isPlainRecord(meta))) {
+      throw outputViolation(tool.name, tool.policy.mode === "write" && !dryRun);
     }
+    return { data, meta };
   }
-  if (!isStructuredData(payload)) {
-    return {
-      data: { value: payload },
-      meta: buildMeta(undefined, catalogVersion, dryRun),
-    };
-  }
-  return {
-    data: payload,
-    meta: buildMeta(undefined, catalogVersion, dryRun),
-  };
+  return restOutput(payload);
 }
 
 function buildMeta(

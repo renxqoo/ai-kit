@@ -4,6 +4,7 @@
  * Compiles to a single standalone binary via:
  *   bun compile examples/static-cli/src/index.ts --outfile ./dist/static-cli
  */
+import { stdioMcp } from "@myriosx/toolkit/mcp/cli";
 import { createCli, defineTool } from "@myriosx/toolkit";
 import * as z from "zod";
 
@@ -36,6 +37,7 @@ const createNote = defineTool({
 });
 
 const app = createCli({
+  mcp: stdioMcp(),
   name: "demo-cli",
   version: "0.1.0",
   description: "Static SDK example exposing CLI + local stdio MCP from one definition",

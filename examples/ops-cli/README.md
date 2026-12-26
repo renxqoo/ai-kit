@@ -41,6 +41,7 @@ Staging now runs `v1.1.0` at revision 4 and prod still runs `v1.0.0`. To select 
 - Both writes require `--env` and `--yes`. Without confirmation the CLI exits with 10. A preview uses `--dry-run` and never changes state.
 - Pass the revision returned by a preview as `--if-revision N` to reject a stale plan. Without this condition, the tool uses the current state when it acquires the lock.
 - Add `--idempotency-key <operation-id>` to the first write and reuse it on retries. Within one environment, the same action, requested version and revision condition replay the original success or failure. A changed request with the same key or a stale plan exits with 6. Check `status` for the current state after a replay.
+- Journal keys must be nonempty and have no leading or trailing spaces. The CLI normalizes incoming keys before storage. A journal containing a noncanonical key fails with `invalid_journal` before another action. Check the recorded outcomes and resolve any conflicting keys before using that journal.
 - Build a standalone binary with `bun run package:cli examples/ops-cli/src/index.ts`. After installation, replace `bun run ops` with `ops`.
 
 ## Adapt to a project

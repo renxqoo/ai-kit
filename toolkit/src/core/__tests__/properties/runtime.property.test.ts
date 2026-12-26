@@ -1,5 +1,6 @@
 import { expect, it } from "bun:test";
 import {
+  ApiError,
   AuthenticationError,
   NetworkError,
   PolicyError,
@@ -12,6 +13,59 @@ import {
 import { forAll } from "../pbt.js";
 
 const baseUrl = "https://gateway.example";
+
+it("failed catalog invalidation never replaces the tool error or skips its hooks", async () => {
+  for (const failure of ["sync", "async", "getter"]) {
+    const events: string[] = [];
+    const error =
+      failure === "getter"
+        ? new ApiError({
+            subtype: "missing",
+            message: "Missing",
+            details: {
+              get catalogOutdated(): boolean {
+                throw new Error("detail unavailable");
+              },
+            },
+          })
+        : new PolicyError({ subtype: "tool_disabled", message: "Disabled" });
+    const runtime = createRuntime({
+      catalog: {
+        ...createHttpCatalog({
+          baseUrl,
+          fetch: async () =>
+            Response.json({ version: "1", tools: [{ name: "read", policy: { mode: "read" } }] }),
+        }),
+        invalidate() {
+          events.push("invalidate");
+          if (failure === "sync") throw new Error("store unavailable");
+          return Promise.reject(new Error("store unavailable"));
+        },
+      },
+      invoker: {
+        async invoke() {
+          throw error;
+        },
+      },
+      plugins: [
+        {
+          name: "observe",
+          onError(error) {
+            events.push(error.subtype);
+          },
+          onSettled(record) {
+            events.push(record.ok ? "success" : "failure");
+          },
+        },
+      ],
+    });
+    const result = await runtime.invoke({ tool: "read" });
+    expect(!result.ok && result.error).toBe(error);
+    expect(events).toEqual(
+      failure === "getter" ? ["missing", "failure"] : ["invalidate", "tool_disabled", "failure"],
+    );
+  }
+});
 
 it("a pre-resolved local name always uses the installed schema and never falls through to remote", async () => {
   const tool = "find";
@@ -286,7 +340,10 @@ it("P5: a failed revalidation serves known tools but never retries a stale miss 
           ttlMs: 0,
           fetch: async () => {
             if (++reads === 1)
-              return Response.json({ tools: [{ name: "known", policy: { mode: "read" } }] });
+              return Response.json({
+                version: "1",
+                tools: [{ name: "known", policy: { mode: "read" } }],
+              });
             return new Response(null, { status: reads % 2 === 0 ? 401 : status });
           },
         }),
@@ -473,7 +530,7 @@ it("cancelling before dispatch prevents both local and custom remote execution",
         : createHttpCatalog({
             baseUrl,
             fetch: async () =>
-              Response.json({ tools: [{ name: "query", policy: { mode: "read" } }] }),
+              Response.json({ version: "1", tools: [{ name: "query", policy: { mode: "read" } }] }),
           }),
       invoker: { invoke: run },
       plugins: [
@@ -592,7 +649,7 @@ it("an HTTP catalog supplies gateway defaults while explicit invocation settings
       calls.push(label + " " + url);
       return Response.json(
         String(url).endsWith("/v1/tools")
-          ? { tools: [{ name: "ping", policy: { mode: "read" } }] }
+          ? { version: "1", tools: [{ name: "ping", policy: { mode: "read" } }] }
           : { data: { ok: true } },
       );
     };

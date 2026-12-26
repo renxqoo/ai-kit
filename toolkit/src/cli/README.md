@@ -22,13 +22,14 @@ await createCli({ name: "demo", version: "1.0.0", tools: [ping] }).run();
 ```sh
 bun cli.ts ping --json
 bun cli.ts tools --verbose
-bun cli.ts mcp config
 bun compile cli.ts --outfile demo
 ```
 
-This package is an SDK for building a CLI. The example creates the executable. For an OAuth gateway, use `createGatewayCli({ name, gateway, oauth: { clientId } })`. Use Bun for the full feature set, including OAuth browser login, file storage and native compilation.
+The CLI runs without any MCP dependencies. To add stdio later, follow the [MCP setup guide](https://github.com/renxqoo/ai-kit/blob/main/docs/mcp.md#enable-mcp-in-a-cli). The example creates the executable. For an OAuth gateway, use `createGatewayCli({ name, gateway, oauth: { clientId } })`. The OAuth manager supports browser login on Bun and Node. File stores require built-in SQLite. Use Bun for the system keychain and native compilation.
 
 Use `defineTask` for separate start, status, wait and optional cancel commands. The wait command prints progress on stderr in human mode. In automation, check the wait command's exit code and parse its `--json` result.
+
+Cancelling a pipe read returns exit code 4. On paginated reads, `--all` stops with exit code 2 and empty stdout when the combined JSON array exceeds 16 MiB. See [input and result limits](https://github.com/renxqoo/ai-kit/blob/main/docs/operations.md#cli-input-and-result-limits).
 
 See the [service integrations](https://github.com/renxqoo/ai-kit/tree/main/examples/services-cli) and [full example](https://github.com/renxqoo/ai-kit/tree/main/examples/full-e2e-demo).
 

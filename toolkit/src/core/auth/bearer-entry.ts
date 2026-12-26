@@ -6,13 +6,10 @@ export {
   createProtectedResourceMetadata,
 } from "./metadata.js";
 export {
-  createIntrospectionVerifier,
-  createJwksBearerVerifier,
   createRequestBearerResolver,
   extractBearerToken,
+  type BearerTokenVerifier,
 } from "./bearer.js";
-export type {
-  BearerTokenVerifier,
-  IntrospectionVerifierOptions,
-  JwksVerifierOptions,
-} from "./bearer.js";
+export { createIntrospectionVerifier, type IntrospectionVerifierOptions } from "./introspection.js";
+export { createJwksBearerVerifier } from "./jwt.js";
+export type { JwksVerifierOptions } from "./jwks-cache.js";

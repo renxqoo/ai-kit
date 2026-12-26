@@ -16,13 +16,8 @@ export {
   isStructuredData,
   validateRemoteHttpBinding,
 } from "./contract.js";
-export {
-  isPlainRecord,
-  matchesJsonSchema,
-  parseSafeJson,
-  resolveJsonPointerRef,
-  schemasAtValue,
-  validateToolInput,
-} from "./validate.js";
+export { isPlainRecord, parseSafeJson } from "./json.js";
+export { resolveJsonPointerRef, schemasAtValue } from "./schema.js";
+export { matchesJsonSchema, validateToolInput } from "./validate.js";
 export { redactSensitive } from "./redact.js";
 export { filterToolsByQuery } from "./search.js";

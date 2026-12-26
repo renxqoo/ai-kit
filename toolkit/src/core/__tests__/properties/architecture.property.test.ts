@@ -61,11 +61,25 @@ it("the shipped SDK dependency graph is acyclic and every core edge stays within
 it("the remote example loads only stateless toolkit modules", async () => {
   const graph = await buildGraph(["examples/remote-mcp-server/src/index.ts"]);
   expect(graph.has("toolkit/src/core/runtime/engine.ts")).toBe(true);
+  // A new local client module must not silently enter the remote bundle.
+  const remoteAuth = new Set([
+    "bearer-entry",
+    "bearer",
+    "metadata",
+    "introspection",
+    "claims",
+    "jwt",
+    "jwks-cache",
+    "types",
+  ]);
   for (const [file, imports] of graph) {
     if (!file.startsWith("toolkit/src/")) continue;
     expect(file).not.toMatch(/^toolkit\/src\/(?:index\.ts|cli\/)/);
+    if (file.startsWith("toolkit/src/core/auth/")) {
+      expect(remoteAuth.has(posix.basename(file, ".ts")), file).toBe(true);
+    }
     expect(file).not.toMatch(
-      /\/(?:store\/(?:file-store|sqlite-lock|key-digest|local)|auth\/(?:session|client|callback-server)|tool\/(?:define|task))\.ts$/,
+      /\/(?:store\/(?:file-store|sqlite-lock|key-digest|local)|tool\/(?:define|task))\.ts$/,
     );
     for (const path of imports) {
       expect(path).not.toMatch(
@@ -73,4 +87,20 @@ it("the remote example loads only stateless toolkit modules", async () => {
       );
     }
   }
+});
+
+it("CLI and root builds contain no MCP adapter, protocol SDK or client configuration parser", async () => {
+  const graph = await buildGraph([
+    "toolkit/src/index.ts",
+    "toolkit/src/cli/index.ts",
+    "toolkit/src/ai-kit.ts",
+  ]);
+  expect(graph.has("toolkit/src/cli/setup.ts")).toBe(true);
+  expect(
+    [...graph.keys()]
+      .filter((path) =>
+        /toolkit\/src\/mcp\/|@modelcontextprotocol\/|jsonc-parser|smol-toml/.test(path),
+      )
+      .slice(0, 5),
+  ).toEqual([]);
 });

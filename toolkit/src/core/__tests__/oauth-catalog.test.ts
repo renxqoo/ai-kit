@@ -8,7 +8,33 @@ import {
   createProtectedResourceMetadata,
   createRuntime,
   extractBearerToken,
+  OAuth21Client,
 } from "../index.js";
+
+it("endpoint resolution uses the client's discovery method and caches its result", async () => {
+  const issuer = "https://issuer.example.com";
+  const signal = new AbortController().signal;
+  let calls = 0;
+  let fetches = 0;
+  class CustomClient extends OAuth21Client {
+    override async discover(received?: AbortSignal) {
+      expect(received).toBe(signal);
+      calls++;
+      return { issuer, token_endpoint: issuer + "/custom" };
+    }
+  }
+  const client = new CustomClient({
+    issuer,
+    fetch: async () => {
+      fetches++;
+      return Response.json({ issuer, token_endpoint: issuer + "/network" });
+    },
+  });
+  expect((await client.resolveEndpoints(signal)).tokenEndpoint).toBe(issuer + "/custom");
+  expect((await client.resolveEndpoints()).tokenEndpoint).toBe(issuer + "/custom");
+  expect(calls).toBe(1);
+  expect(fetches).toBe(0);
+});
 
 describe("@myriosx/toolkit/core — OAuth 2.1 (RFC 8414/8628/7591/9728/8707) and dynamic HttpCatalog", () => {
   let server: ReturnType<typeof Bun.serve>;

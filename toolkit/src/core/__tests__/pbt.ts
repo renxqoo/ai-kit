@@ -1,13 +1,12 @@
 /** Deterministic, zero-dependency property-based test runner (Mulberry32 PRNG). */
-export interface Rng {
-  next(): number;
+interface Rng {
   int(min: number, max: number): number;
   bool(): boolean;
   pick<T>(items: readonly T[]): T;
   string(alphabet: string, minLen: number, maxLen: number): string;
 }
 
-export function createRng(seed: number): Rng {
+function createRng(seed: number): Rng {
   let state = seed >>> 0;
   const next = (): number => {
     state = (state + 0x6d2b79f5) >>> 0;
@@ -16,7 +15,6 @@ export function createRng(seed: number): Rng {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
   return {
-    next,
     int(min: number, max: number): number {
       return min + Math.floor(next() * (max - min + 1));
     },

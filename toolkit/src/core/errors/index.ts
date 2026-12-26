@@ -131,7 +131,12 @@ export function exitCodeOf(category: ErrorCategory): number {
 
 export function toAiKitError(error: unknown): AiKitError {
   if (error instanceof AiKitError) return error;
-  const message = error instanceof Error ? error.message : String(error);
+  let message: string | undefined;
+  try {
+    message = error instanceof Error ? error.message : String(error);
+  } catch {
+    // Thrown values may lack a string representation.
+  }
   return new InternalError({
     subtype: "unknown",
     message: message || "Unexpected internal error",
@@ -139,7 +144,12 @@ export function toAiKitError(error: unknown): AiKitError {
   });
 }
 
+// A reference back to the error re-enters toJSON with a fresh JSON.stringify
+// traversal. Stop it here so the enclosing call can omit the cyclic details.
+const serializingDetails = new WeakSet<AiKitError>();
+
 export function serializeError(error: AiKitError): SerializedError {
+  if (serializingDetails.has(error)) throw new TypeError("Circular error details");
   const out: SerializedError = {
     type: error.category,
     subtype: error.subtype,
@@ -148,6 +158,20 @@ export function serializeError(error: AiKitError): SerializedError {
   if (error.code !== undefined) out.code = error.code;
   if (error.hint !== undefined) out.hint = error.hint;
   if (error.retryable !== undefined) out.retryable = error.retryable;
-  if (error.details !== undefined) out.details = error.details;
+  // Keep the original diagnostics available to SDK callers. Only include a
+  // stable object on the wire so a provider's details cannot mask its error.
+  serializingDetails.add(error);
+  try {
+    const raw = error.details;
+    if (raw === undefined) return out;
+    const details: unknown = JSON.parse(JSON.stringify(raw));
+    if (details && typeof details === "object" && !Array.isArray(details)) {
+      out.details = details as ErrorDetails;
+    }
+  } catch {
+    // Optional details may contain cycles, BigInts or a throwing getter or toJSON.
+  } finally {
+    serializingDetails.delete(error);
+  }
   return out;
 }

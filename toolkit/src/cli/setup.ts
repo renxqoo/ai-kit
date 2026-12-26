@@ -1,5 +1,6 @@
 import { createOAuth21Manager } from "../core/auth/index.js";
 import { createHttpCatalog } from "../core/catalog/index.js";
+import { ValidationError } from "../core/errors/index.js";
 import { createRuntime } from "../core/runtime/index.js";
 import { createFileStore } from "../core/store/local.js";
 import { createCliApp } from "./app.js";
@@ -11,27 +12,32 @@ import type {
   LocalCliOptions,
 } from "./types.js";
 
-/** Existing runtimes opt into stdio. Tool lists include it by default. */
+/** Only explicit adapters add a transport to a CLI. */
 export function createCli(options: CreateCliOptions | LocalCliOptions): ConfiguredCli {
-  const { name, version = "0.0.0" } = options;
+  const { version = "0.0.0" } = options;
   const runtime =
     options.runtime ??
     createRuntime({
-      tools: options.tools,
+      tools: [...(options.tools ?? []), ...(options.resources?.flat() ?? [])],
       plugins: options.plugins,
       auth: options.authManager?.resolver,
     });
-  const autoStdio = options.mcp ?? !options.runtime;
-  const startStdioMcp =
-    options.startStdioMcp ??
-    (autoStdio
-      ? async (signal?: AbortSignal) => {
-          const mcp = await import("../mcp/index.js");
-          const handle = await mcp.startStdioMcp({ name, version, runtime, signal });
-          await handle.closed;
-        }
-      : undefined);
-  return createCliApp({ ...options, runtime, version, startStdioMcp });
+  const { mcp: adapter, startStdioMcp: start, ...cli } = options;
+  if (adapter !== undefined && adapter !== false && typeof adapter?.start !== "function")
+    throw new ValidationError({
+      subtype: "invalid_argument",
+      message: "Pass mcp: stdioMcp() from @myriosx/toolkit/mcp/cli to enable MCP.",
+    });
+  const mcp =
+    adapter === false
+      ? undefined
+      : start
+        ? {
+            start: ({ signal }: { signal?: AbortSignal }) => start(signal),
+            commands: adapter?.commands,
+          }
+        : adapter;
+  return createCliApp({ ...cli, runtime, version, mcp });
 }
 
 /** The local CLI and stdio server share the same account, catalog, and runtime. */
@@ -72,7 +78,7 @@ export function createGatewayCli(options: GatewayCliOptions): GatewayCli {
     tools,
   });
   return {
-    ...createCli({ ...cli, name, runtime, authManager, mcp: cli.mcp ?? true }),
+    ...createCli({ ...cli, name, runtime, authManager }),
     authManager,
   };
 }

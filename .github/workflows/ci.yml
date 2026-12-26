@@ -32,5 +32,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Check types, lint, formatting and tests
         run: bun run verify
+      - name: Exercise concurrent uploads over loopback HTTP
+        run: bun run verify:production
       - name: Test the npm archive with Node and Bun
         run: bun run verify:npm

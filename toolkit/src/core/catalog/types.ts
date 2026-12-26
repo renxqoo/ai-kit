@@ -1,5 +1,5 @@
 import type { AiKitError } from "../errors/index.js";
-import type { FetchLike } from "../http/client.js";
+import type { FetchLike } from "../http/transport.js";
 import type { AuthIdentity, ToolDescriptor } from "../tool/types.js";
 
 export interface CatalogSnapshot {

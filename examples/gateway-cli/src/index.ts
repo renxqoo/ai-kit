@@ -4,6 +4,7 @@
  * Connects to any OAuth 2.1 + dynamic tool catalog gateway configured via environment variables,
  * while merging offline-safe local tools into the same catalog.
  */
+import { stdioMcp } from "@myriosx/toolkit/mcp/cli";
 import { createGatewayCli, defineTool } from "@myriosx/toolkit/cli";
 
 const appName = process.env.AI_KIT_APP_NAME ?? "company-cli";
@@ -32,6 +33,7 @@ const localDiag = defineTool({
 });
 
 const app = createGatewayCli({
+  mcp: stdioMcp(),
   name: appName,
   version: "0.1.0",
   description: "Dynamic OAuth 2.1 gateway CLI + Local MCP",

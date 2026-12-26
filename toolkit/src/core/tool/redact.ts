@@ -49,28 +49,21 @@ function stepInto(container: unknown, segment: string): unknown {
     : undefined;
 }
 
-function safeClone(value: unknown, ancestors = new WeakSet<object>()): unknown {
+// JSON Pointers name occurrences. Two paths may point to the same source
+// object, so clone each path independently and break only ancestor cycles.
+function safeClone(value: unknown, ancestors = new Set<object>()): unknown {
+  if (typeof value === "function") return "[Function]";
   if (value === null || typeof value !== "object") return value;
+  if (ancestors.has(value)) return "[Circular]";
+  ancestors.add(value);
   try {
-    return structuredClone(value);
-  } catch {
-    if (ancestors.has(value)) return "[Circular]";
-    ancestors.add(value);
-    try {
-      if (Array.isArray(value)) return value.map((item) => safeClone(item, ancestors));
-      const copy: Record<string, unknown> = {};
-      for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-        if (UNSAFE_SEGMENTS.has(key)) continue;
-        Object.defineProperty(copy, key, {
-          value: typeof entry === "function" ? "[Function]" : safeClone(entry, ancestors),
-          enumerable: true,
-          writable: true,
-          configurable: true,
-        });
-      }
-      return copy;
-    } finally {
-      ancestors.delete(value);
+    if (Array.isArray(value)) return value.map((item) => safeClone(item, ancestors));
+    const copy: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (!UNSAFE_SEGMENTS.has(key)) copy[key] = safeClone(entry, ancestors);
     }
+    return copy;
+  } finally {
+    ancestors.delete(value);
   }
 }

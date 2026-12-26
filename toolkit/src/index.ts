@@ -1,4 +1,3 @@
-/** Shared runtime and adapters. Narrow imports are available under /core, /cli and /mcp. */
+/** Core and CLI work without plugins. Import MCP APIs from @myriosx/toolkit/mcp. */
 export * from "./core/index.js";
 export * from "./cli/index.js";
-export * from "./mcp/index.js";

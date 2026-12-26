@@ -18,14 +18,30 @@
     "./core/catalog": "./src/core/catalog/index.ts",
     "./core/runtime": "./src/core/runtime/index.ts",
     "./cli": "./src/cli/index.ts",
-    "./mcp": "./src/mcp/index.ts"
+    "./mcp": "./src/mcp/index.ts",
+    "./mcp/cli": "./src/mcp/cli.ts"
   },
   "dependencies": {
-    "zod": "^4.0.0",
-    "@modelcontextprotocol/sdk": "^1.26.0",
-    "@types/node": "^22.0.0 || ^24.0.0 || ^26.0.0"
+    "@types/node": "^22.0.0 || ^24.0.0 || ^26.0.0",
+    "ajv": "^8.20.0",
+    "ajv-formats": "^3.0.1",
+    "yaml": "^2",
+    "zod": "^4.0.0"
   },
-  "devDependencies": {
-    "ajv": "^8.20.0"
+  "peerDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "jsonc-parser": "^3.3.1",
+    "smol-toml": "^1.9.1"
+  },
+  "peerDependenciesMeta": {
+    "@modelcontextprotocol/sdk": {
+      "optional": true
+    },
+    "jsonc-parser": {
+      "optional": true
+    },
+    "smol-toml": {
+      "optional": true
+    }
   }
 }

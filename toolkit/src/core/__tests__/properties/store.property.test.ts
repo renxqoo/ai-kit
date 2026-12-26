@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, it, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -9,7 +9,12 @@ import {
   createMemoryStore,
   type StoreTransaction,
 } from "../../store/index.js";
-import { createFileStore, withSqliteLock } from "../../store/local.js";
+import {
+  createFileStore,
+  createKeychainStore,
+  type KeychainBackend,
+  withSqliteLock,
+} from "../../store/local.js";
 import { forAll } from "../pbt.js";
 
 type Doc = { items: number[] } | undefined | null | false | 0 | "";
@@ -233,5 +238,125 @@ describe("Store properties", () => {
       expect(Object.isFrozen(snapshot.items)).toBe(true);
       expect(await cache.get("plain")).toBe(snapshot);
     });
+  });
+});
+
+it("keychain transactions coordinate processes, isolate directories and never fall back to files", async () => {
+  await inTempDir(async (dir) => {
+    const records = new Map<string, string>();
+    let denied = false;
+    const backend: KeychainBackend = {
+      async get({ service, name }) {
+        return records.get(service + "/" + name) ?? null;
+      },
+      async set({ service, name, value }) {
+        if (denied) throw new Error("Keychain locked");
+        await Promise.resolve();
+        records.set(service + "/" + name, value);
+      },
+      async delete({ service, name }) {
+        records.delete(service + "/" + name);
+      },
+    };
+    const a = createKeychainStore({ dir, backend });
+    const b = createKeychainStore({ dir, backend });
+    const other = createKeychainStore({ dir: join(dir, "separate"), backend });
+    await a.set("account", { secret: "private", counter: 0 });
+    expect(await other.get("account")).toBeNull();
+    await Promise.all(
+      Array.from({ length: 12 }, (_, i) =>
+        (i % 2 ? a : b).transact<void, { counter: number; secret: string }>(
+          "account",
+          async (tx) => {
+            const value = tx.read()!;
+            await Promise.resolve();
+            tx.write({ ...value, counter: value.counter + 1 });
+          },
+        ),
+      ),
+    );
+    expect(await b.get("account")).toEqual({ secret: "private", counter: 12 });
+    denied = true;
+    await expect(a.set("account", "override")).rejects.toThrow("Keychain locked");
+    expect(await b.get("account")).toEqual({ secret: "private", counter: 12 });
+    expect(readdirSync(dir)).toEqual(["locks"]);
+    expect([...records.keys()].join("")).not.toContain("account");
+    await b.delete("account");
+    expect(await a.get("account")).toBeNull();
+    expect(records.size).toBe(0);
+  });
+});
+
+for (const backend of ["file", "keychain"]) {
+  it(
+    backend + " preserves committed data when a numeric value cannot be represented by JSON",
+    async () => {
+      await inTempDir(async (dir) => {
+        let value: string | null = null;
+        const stub: KeychainBackend = {
+          async get() {
+            return value;
+          },
+          async set(entry) {
+            value = entry.value;
+          },
+          async delete() {
+            value = null;
+          },
+        };
+        const open = () =>
+          backend === "file"
+            ? createFileStore({ dir })
+            : createKeychainStore({ dir, backend: stub });
+        const store = open();
+        await store.set("item", { amount: 3 });
+        for (const number of [NaN, Infinity, -Infinity, 42n]) {
+          for (const invalid of [number, { nested: [number] }]) {
+            await expect(store.set("item", invalid)).rejects.toMatchObject({
+              subtype: "store_write_failed",
+            });
+            expect(await open().get("item")).toEqual({ amount: 3 });
+          }
+        }
+        const cycle: unknown[] = [];
+        cycle.push(cycle);
+        await expect(store.set("item", cycle)).rejects.toMatchObject({
+          subtype: "store_write_failed",
+        });
+        expect(await open().get("item")).toEqual({ amount: 3 });
+        for (const valid of [0, false, "", Number.MAX_VALUE, Number.MIN_VALUE]) {
+          await store.set("item", valid);
+          expect(await open().get<typeof valid>("item")).toBe(valid);
+        }
+      });
+    },
+  );
+}
+
+it("file store recovers after directory removal and cleans up unsuccessful replacement files", async () => {
+  await inTempDir(async (dir) => {
+    const store = createFileStore({ dir });
+    const data = join(dir, "data");
+    await store.clear!();
+    for (const key of ["jobs", "balances"]) {
+      await store.set(key, 1);
+      rmSync(data, { recursive: true });
+      await store.set(key, 2);
+      expect(await store.get<number>(key)).toBe(2);
+      const name = readdirSync(data)[0]!;
+      const path = join(data, name);
+      writeFileSync(path, "{");
+      await expect(store.get(key)).rejects.toMatchObject({ subtype: "corrupted_store" });
+      rmSync(path);
+      mkdirSync(path);
+      await expect(store.set(key, 3)).rejects.toMatchObject({ subtype: "store_write_failed" });
+      expect(readdirSync(data)).toEqual([name]);
+      await expect(store.delete(key)).rejects.toMatchObject({ subtype: "store_delete_failed" });
+      rmSync(path, { recursive: true });
+      await store.set(key, 4);
+      expect(await store.get<number>(key)).toBe(4);
+      await store.clear!();
+      expect(await store.get(key)).toBeNull();
+    }
   });
 });

@@ -23,6 +23,7 @@ export interface ToolMeta {
   [key: string]: unknown;
 }
 
+/** The runtime snapshots both fields as JSON after the final afterInvoke hook. */
 export interface ToolOutput<T extends StructuredData = StructuredData> {
   data: T;
   meta?: ToolMeta;
@@ -89,6 +90,7 @@ export interface AuthIdentity {
 export interface ToolExecutionContext {
   readonly onProgress?: (event: TaskProgress) => void;
   readonly http: ToolHttpClient;
+  readonly maxRequestBytes?: number;
   readonly auth: AuthIdentity | null;
   readonly channel: InvocationChannel;
   readonly dryRun: boolean;
@@ -109,6 +111,8 @@ export interface RegisteredLocalTool<
   readonly descriptor: ToolDescriptor;
   readonly schema?: z.ZodObject;
   readonly executionLimit?: (input: Input) => ExecutionLimit;
+  /** Extra attempts shared by all credentials for one read. Never applies to writes. */
+  readonly readRetries?: number;
   readonly run: LocalToolHandler<Input, Output>;
   readonly dryRunPreview?: LocalToolHandler<Input, StructuredData>;
 }

@@ -1,3 +1,4 @@
+import type { McpResource, McpPrompt } from "./content.js";
 import type {
   AuthResolver,
   BearerTokenVerifier,
@@ -24,6 +25,8 @@ export interface McpServerBridgeOptions {
   /** Tool count threshold for `adaptive` mode. Defaults to 25. */
   adaptiveThreshold?: number;
   instructions?: string;
+  resources?: readonly McpResource[];
+  prompts?: readonly McpPrompt[];
 }
 
 export interface HttpMcpHandlerOptions extends McpServerBridgeOptions {
@@ -35,6 +38,10 @@ export interface HttpMcpHandlerOptions extends McpServerBridgeOptions {
   stateful?: boolean;
   /** Prefer JSON responses over SSE for POST requests. Defaults to `true` in stateless mode. */
   enableJsonResponse?: boolean;
+  /** POST body in bytes including the JSON-RPC envelope. Defaults to 4 MiB. */
+  maxRequestBytes?: number;
+  /** Concurrent POSTs through the end of the response stream. Defaults to 256. */
+  maxConcurrentRequests?: number;
   /** Max concurrent stateful sessions before returning 503. Defaults to 1000. */
   maxSessions?: number;
   /** Idle TTL (ms) for stateful sessions before automatic eviction. Defaults to 30 minutes. */
@@ -61,6 +68,6 @@ export interface HttpMcpController {
   readonly protectedResourceMetadata?: ProtectedResourceMetadata;
   /** Invalidate catalog cache (all accounts if omitted, or subject-scoped) and notify active sessions. */
   notifyToolsChanged(identity?: AuthIdentity | null): Promise<number>;
-  /** Close all active stateful sessions and timers gracefully. */
+  /** Stop accepting MCP requests in both modes and close stateful sessions and timers. */
   close(): Promise<void>;
 }

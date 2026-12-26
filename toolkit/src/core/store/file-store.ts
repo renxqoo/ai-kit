@@ -13,7 +13,7 @@ import { join, resolve } from "node:path";
 import { InternalError } from "../errors/index.js";
 import { storeKeyDigest } from "./key-digest.js";
 import { withSqliteLock } from "./sqlite-lock.js";
-import { runTransaction } from "./transaction.js";
+import { encodeStoreDocument, runTransaction } from "./transaction.js";
 import type { StoreTransaction, TransactionalStore } from "./types.js";
 
 export interface FileStoreOptions {
@@ -82,7 +82,7 @@ export function createFileStore(options: FileStoreOptions): TransactionalStore {
   const writeDocAtomic = (path: string, value: unknown): void => {
     ensureDirs();
     const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
-    const body = `${JSON.stringify(value, null, 2)}\n`;
+    const body = `${encodeStoreDocument(value, 2)}\n`;
     try {
       try {
         writeFileSync(tmp, body, { encoding: "utf8", mode: 0o600, flag: "wx" });

@@ -3,7 +3,7 @@
 Expose an ai-kit runtime over local stdio or Streamable HTTP. The default adaptive mode exposes direct tools for small catalogs and search, describe and invoke tools for larger ones.
 
 ```sh
-bun add @myriosx/toolkit
+bun add @myriosx/toolkit @modelcontextprotocol/sdk@^1.32.2
 ```
 
 Save as `server.ts` and configure your MCP client to launch `bun server.ts`.
@@ -20,9 +20,15 @@ await server.closed;
 
 Keep stdout available for MCP messages. For HTTP, use `createHttpMcpHandler` with a request-scoped identity and call `close()` during shutdown. See the [remote server example](https://github.com/renxqoo/ai-kit/tree/main/examples/remote-mcp-server).
 
+Shutdown rejects new requests with HTTP 503 and releases stateful sessions. A call already dispatched in stateless mode can finish. If a pending stateful JSON request returns `retryable: false`, check the outcome before repeating a write.
+
+## Connect a client
+
+See the [MCP guide](https://github.com/renxqoo/ai-kit/blob/main/docs/mcp.md) for `createMcpClient`, `fromMCP`, `createMcpGateway`, `serveMcp`, resources, prompts and desktop client configuration.
+
 ## Calling tools
 
-Read `tools/list` before invoking a write. Direct calls use the advertised `_dryRun`, `_confirm` and `_idempotencyKey` controls. If a business field collides with a control, the schema gives the business object a wrapper such as `input`. On a flat write, `dryRun`, `confirmed` and `idempotencyKey` are accepted only when declared as business fields. They never act as direct controls.
+Read `tools/list` before invoking a write. Direct calls use the advertised `_dryRun`, `_confirm` and `_idempotencyKey` controls. If a control collides with a field or affects business validation, the schema gives the business object a wrapper such as `input`. For example, a write with `maxProperties: 1` can accept `{"input":{"id":"ord-1001"},"_confirm":true}` without counting the confirmation as a second business field. Use the wrapper name in the listing. On a flat write, `dryRun`, `confirmed` and `idempotencyKey` are accepted only when declared as business fields. They never act as direct controls.
 
 In meta mode, `invoke_tool` accepts only `name`, `input`, `dryRun`, `confirmed` and `idempotencyKey`. Put business arguments inside `input`. For example, preview a refund with `{"name":"orders.refund","input":{"id":"ord-1001","reason":"duplicate"},"dryRun":true}`.
 

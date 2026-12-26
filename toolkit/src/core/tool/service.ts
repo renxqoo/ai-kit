@@ -1,4 +1,3 @@
-import { InternalError } from "../errors/index.js";
 import { assertValidToolName } from "./contract.js";
 import type { ExecutionLimit } from "./deadline.js";
 import { localDescriptor, type LocalToolFields } from "./local.js";
@@ -9,7 +8,6 @@ import type {
   ToolOutput,
   ToolPolicy,
 } from "./types.js";
-import { isPlainRecord } from "./validate.js";
 
 /** Public name, object input and explicit policy for one selected operation. */
 export interface ServiceOperation extends LocalToolFields {
@@ -44,15 +42,6 @@ export function defineService<const Operation extends ServiceOperation>(
     assertValidToolName(localName);
     const { inputSchema, policy } = operation;
     const name = namespace === undefined ? localName : namespace + "." + localName;
-    if (
-      !isPlainRecord(inputSchema) ||
-      (inputSchema.type !== undefined && inputSchema.type !== "object")
-    ) {
-      throw new InternalError({
-        subtype: "invalid_schema",
-        message: `Service operation "${name}" requires a JSON object schema`,
-      });
-    }
     return {
       descriptor: localDescriptor(operation, {
         name,

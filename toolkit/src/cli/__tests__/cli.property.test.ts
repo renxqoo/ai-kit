@@ -198,6 +198,7 @@ describe("@myriosx/toolkit/cli — Property Tests for Routing, Coercion, & Outpu
           baseUrl: "https://gateway.example",
           fetch: async () =>
             Response.json({
+              version: "1",
               tools: [{ name: "batch.list", inputSchema, policy: { mode: "read" } }],
             }),
         }),
@@ -391,7 +392,7 @@ describe("@myriosx/toolkit/cli — Property Tests for Routing, Coercion, & Outpu
       const runtime = createRuntime({
         catalog: createHttpCatalog({
           baseUrl: "https://gateway.example",
-          fetch: async () => Response.json({ tools }),
+          fetch: async () => Response.json({ version: "1", tools }),
         }),
         invoker: {
           async invoke(_, input) {
@@ -428,6 +429,7 @@ describe("@myriosx/toolkit/cli — Property Tests for Routing, Coercion, & Outpu
           baseUrl: "https://gateway.example",
           fetch: async () =>
             Response.json({
+              version: "1",
               tools: [{ name: "orders.list", inputSchema, policy: { mode: "read" } }],
             }),
         }),
@@ -579,7 +581,7 @@ describe("@myriosx/toolkit/cli — Property Tests for Routing, Coercion, & Outpu
       authManager,
     });
 
-    for (const badPort of ["abc", "99999", "65536", "-1", "12.5", ""]) {
+    for (const badPort of ["abc", "99999", "65536", "-1", "12.5", "", "1e2", "0x10", " 80"]) {
       const ioBadPort = makeIo();
       expect(await authCli.execute(["auth", "login", "--port", badPort, "--json"], ioBadPort)).toBe(
         2,
@@ -589,7 +591,8 @@ describe("@myriosx/toolkit/cli — Property Tests for Routing, Coercion, & Outpu
     }
     expect(tokenCalls).toBe(0);
 
-    for (const goodPort of ["0", "45123"]) {
+    const validPorts = ["0", "45123", "65535"];
+    for (const goodPort of validPorts) {
       const ioGoodPort = makeIo();
       expect(
         await authCli.execute(
@@ -599,7 +602,7 @@ describe("@myriosx/toolkit/cli — Property Tests for Routing, Coercion, & Outpu
       ).toBe(0);
       expect(JSON.parse(ioGoodPort.out).data.authenticated).toBe(true);
     }
-    expect(tokenCalls).toBe(2);
+    expect(tokenCalls).toBe(validPorts.length);
   });
 
   describe("P8b (R15)", () => {

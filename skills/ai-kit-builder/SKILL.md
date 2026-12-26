@@ -54,13 +54,13 @@ Give every gateway tool an explicit read or write policy. Enable `retryOn401: tr
 
 ### 2. When the service uses OAuth 2.1 (RFC 8414 / 8628 / 7591 / 8707 / 9728)
 
-- **CLI + Local stdio MCP**: use `createGatewayCli({ name, gateway, stateDir, oauth: { clientId, scopes } })` from `@myriosx/toolkit/cli`. Configure `oauth.issuer` if separate. The returned app exposes `runtime` and `authManager`. Keep the prior `stateDir` and `oauth.namespace` when migrating a known gateway.
+- **CLI + Local stdio MCP**: use `createGatewayCli({ name, gateway, stateDir, oauth: { clientId, scopes }, mcp: stdioMcp() })` from `@myriosx/toolkit/cli`. Configure `oauth.issuer` if separate. The returned app exposes `runtime` and `authManager`. Keep the prior `stateDir` and `oauth.namespace` when migrating a known gateway.
 - **Remote Streamable HTTP MCP**: never use `createFileStore`! Use `createLruCacheStore()` for `createHttpCatalog`, pass `oauth: { resource, authorizationServers, verifyBearer }` into `createHttpMcpHandler`, and serve with `Bun.serve({ fetch: mcp.fetch })`.
 - If a gateway does not expose `/.well-known/oauth-authorization-server`, pass explicit `endpoints` to `createOAuth21Manager`.
 
 ### 3. Expose CLI + Both MCP Transports
 
-- **CLI + Local stdio MCP**: the tools and gateway shortcuts include stdio by default. For an existing runtime use `createCli({ name, version, runtime, authManager, mcp: true })`. Provide `startStdioMcp` for custom server options.
+- CLI-only apps use `createCli` or `createGatewayCli` from `@myriosx/toolkit/cli` with no MCP dependencies. For local stdio, add `@modelcontextprotocol/sdk@^1.32.2`, `jsonc-parser@^3.3.1` and `smol-toml@^1.9.1`. Import `stdioMcp` from `@myriosx/toolkit/mcp/cli` and pass `mcp: stdioMcp()`. Import MCP server and client APIs from `@myriosx/toolkit/mcp`.
 - **Remote HTTP MCP**: wire `createHttpMcpHandler({ name, version, runtime, mode: "adaptive", adaptiveThreshold: 25, oauth })`.
   - Use `stateful: false` (default) for stateless horizontal scaling.
   - Enable `stateful: true` when pushing `notifications/tools/list_changed` via `mcp.notifyToolsChanged(identity)`.

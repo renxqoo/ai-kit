@@ -98,6 +98,64 @@ it("P8: repeated flags use each tuple position before the variable tail, like JS
   });
 });
 
+it("boolean business values have the same spelling in flags, positional arguments and arrays", async () => {
+  const app = local(
+    defineTool({
+      name: "filter",
+      input: z.object({
+        active: z.boolean().optional(),
+        tags: z.array(z.boolean()).optional(),
+        label: z.union([z.boolean(), z.string()]).optional(),
+      }),
+      positionalArgs: ["active"],
+      run: (_, data) => ({ data }),
+    }),
+  );
+  for (const word of ["TRUE", "True", "tRuE", "false", "FALSE", "False", "0", "1"]) {
+    const active = word === "1" || word.toLowerCase() === "true";
+    for (const flags of [["--active", word], ["--active=" + word], [word]]) {
+      const result = await run(app, "filter", "--json", ...flags, "--tags", word, "--tags=" + word);
+      expect(result.code, result.err).toBe(0);
+      expect(JSON.parse(result.out).data).toEqual({ active, tags: [active, active] });
+    }
+    // A mixed-case word was already a valid string in an ambiguous union.
+    for (const flags of [["--label", word], ["--label=" + word]]) {
+      const result = await run(app, "filter", "--json", ...flags);
+      expect(JSON.parse(result.out).data).toEqual({
+        label: word === word.toLowerCase() ? active : word,
+      });
+    }
+  }
+});
+
+it("a union keeps a string when its numeric candidate is excluded by the schema", async () => {
+  const properties = { id: { type: ["integer", "string"] } };
+  const nonzero = { not: { const: 0 } };
+  for (const inputSchema of [
+    { properties: { id: { anyOf: [{ type: "integer", ...nonzero }, { type: "string" }] } } },
+    { properties, patternProperties: { "^i": nonzero }, additionalProperties: false },
+    {
+      properties,
+      allOf: [{ patternProperties: { "^i": nonzero, d$: true }, additionalProperties: false }],
+    },
+    { properties, allOf: [{ additionalProperties: nonzero }] },
+  ]) {
+    const app = local(
+      ...defineService({
+        operations: [{ name: "lookup", policy: { mode: "read" }, inputSchema }],
+        invoke: (_, data) => ({ data }),
+      }),
+    );
+    for (const n of [-1, 0, 1]) {
+      for (const flags of [["--id", String(n)], ["--id=" + n]]) {
+        const result = await run(app, "lookup", "--json", ...flags);
+        expect(result.code, result.err).toBe(0);
+        expect(JSON.parse(result.out).data).toEqual({ id: n === 0 ? "0" : n });
+      }
+    }
+  }
+});
+
 it("a separated false confirmation or ambiguous preview never runs the write handler", async () => {
   let writes = 0;
   const app = local(
@@ -301,10 +359,33 @@ it("a local CLI needs only a name and tools, with optional built-in stdio", asyn
   expect((await run(app, "--version")).out).toBe("demo/0.0.0\n");
   expect(JSON.parse((await run(app, "ping", "--json")).out).data).toEqual({ alive: true });
   expect((await app.runtime.describeTool("ping"))?.description).toBe("ping");
-  expect((await run(app, "--help")).out).toContain("stdio MCP");
+  expect((await run(app, "--help")).out).not.toContain("stdio MCP");
+  const { stdioMcp } = await import("../../mcp/cli.js");
+  const enabled = createCli({ name: "demo", tools: [tool], mcp: stdioMcp() });
+  expect((await run(enabled, "--help")).out).toContain("stdio MCP");
   expect(
     (await run(createCli({ name: "demo", tools: [tool], mcp: false }), "--help")).out,
   ).not.toContain("stdio MCP");
+});
+
+it("a custom stdio hook starts only when enabled and never advertises unavailable management commands", async () => {
+  let starts = 0;
+  const config = {
+    name: "demo",
+    tools: [],
+    startStdioMcp: async () => {
+      starts++;
+    },
+  };
+  const app = createCli(config);
+  expect((await run(app, "--help")).out).not.toContain("mcp config");
+  expect((await run(app, "mcp", "--help")).out).toBe("Usage: demo mcp\n");
+  expect((await run(app, "mcp", "config")).code).toBe(2);
+  expect((await run(app, "mcp")).code).toBe(0);
+  expect((await run(createCli({ ...config, mcp: false }), "mcp")).code).toBe(2);
+  expect(starts).toBe(1);
+  // @ts-expect-error Old JavaScript settings must also produce an actionable error.
+  expect(() => createCli({ ...config, mcp: true })).toThrow("stdioMcp()");
 });
 
 it("gateway shorthand shares the configured transport and store across discovery and execution", async () => {
@@ -318,7 +399,7 @@ it("gateway shorthand shares the configured transport and store across discovery
       calls.push(String(url));
       return Response.json(
         String(url).endsWith("/v1/tools")
-          ? { tools: [{ name: "hello", policy: { mode: "read" } }] }
+          ? { version: "1", tools: [{ name: "hello", policy: { mode: "read" } }] }
           : { data: { greeting: "Hello" } },
       );
     },
@@ -381,7 +462,7 @@ it("human gateway errors still report a useful message with nonstandard issue de
       oauth: { staticBearerToken: "demo-fixture" },
       fetch: async (url) =>
         String(url).endsWith("/v1/tools")
-          ? Response.json({ tools: [{ name: "find", policy: { mode: "read" } }] })
+          ? Response.json({ version: "1", tools: [{ name: "find", policy: { mode: "read" } }] })
           : Response.json({ message: "Unknown field", details: { issues } }, { status: 422 }),
     });
     const failed = await run(app, "find");
@@ -402,6 +483,7 @@ it("gateway CLI rejects invalid confirmation and tells callers to reconcile an u
       fetch: async (url) => {
         if (String(url).endsWith("/v1/tools")) {
           return Response.json({
+            version: "1",
             tools: [{ name: "save", policy: { mode: "write", confirmation } }],
           });
         }
@@ -422,6 +504,106 @@ it("gateway CLI rejects invalid confirmation and tells callers to reconcile an u
         "Check whether the write took effect",
       );
       expect(commits).toBe(2);
+    }
+  }
+});
+
+it("the advertised cursor flag and --all send identical opaque strings", async () => {
+  for (const other of ["integer", "boolean", "number"]) {
+    for (const token of [
+      "123",
+      "001",
+      "0",
+      "1",
+      "true",
+      "false",
+      "-2",
+      "1.25",
+      "1e5",
+      "--yes",
+      "a=b",
+    ]) {
+      const seen: unknown[] = [];
+      const app = local(
+        ...defineService({
+          operations: [
+            {
+              name: "page",
+              policy: { mode: "read" },
+              inputSchema: {
+                type: "object",
+                properties: { nextToken: { type: ["string", other] } },
+              },
+            },
+          ],
+          invoke(_, input) {
+            seen.push(input.nextToken);
+            return input.nextToken === undefined
+              ? { data: [0], meta: { pagination: { complete: false, nextToken: token } } }
+              : { data: [1], meta: { pagination: { complete: true } } };
+          },
+        }),
+      );
+      const first = await run(app, "page");
+      expect(first.out).toContain("--next-token='" + token + "'");
+      expect((await run(app, "page", "--next-token=" + token)).code).toBe(0);
+      expect((await run(app, "page", "--all", "--json")).code).toBe(0);
+      expect(seen, other + " " + token).toEqual([undefined, token, undefined, token]);
+    }
+  }
+});
+
+it("array element constraints preserve intersections of unions through references and tuple positions", async () => {
+  for (const tuple of [true, false])
+    for (const reverse of [true, false])
+      for (const useRef of [true, false]) {
+        const items = (type: unknown) =>
+          tuple ? { prefixItems: [{ type }], items: { type } } : { items: { type } };
+        const allOf = [items(["integer", "string"]), items("string")];
+        const array = { type: "array", allOf: reverse ? allOf.reverse() : allOf };
+        const app = local(
+          ...defineService({
+            operations: [
+              {
+                name: "pick",
+                policy: { mode: "read" },
+                inputSchema: {
+                  type: "object",
+                  $defs: { array },
+                  properties: { ids: useRef ? { $ref: "#/$defs/array" } : array },
+                },
+              },
+            ],
+            invoke: (_, input) => ({ data: input }),
+          }),
+        );
+        const input = { ids: ["123", "0", "-3"] };
+        const result = await run(app, "pick", ...input.ids.map((x) => "--ids=" + x), "--json");
+        const document = await run(app, "pick", "--input", JSON.stringify(input), "--json");
+        expect(document.code).toBe(0);
+        expect(result).toEqual(document);
+        expect(JSON.parse(result.out).data).toEqual(input);
+      }
+});
+
+it("help returns local diagnostics when either listing or identity resolution ignores cancellation", async () => {
+  for (const stage of ["catalog", "identity"]) {
+    const gate = Promise.withResolvers<never>();
+    const runtime = createRuntime({
+      tools: [defineTool({ name: "local.check", requireAuth: false, run: () => ({ data: null }) })],
+      ...(stage === "identity"
+        ? { auth: { mode: "local" as const, resolve: () => gate.promise } }
+        : { catalog: { list: () => gate.promise, get: async () => null, search: async () => [] } }),
+    });
+    const app = createCli({ name: "demo", runtime, helpTimeoutMs: 50 });
+    const pending = run(app, "--help");
+    try {
+      const result = await Promise.race([pending, Bun.sleep(500)]);
+      expect(result?.code, stage).toBe(0);
+      expect(result?.out).toContain("local check");
+    } finally {
+      gate.reject(new Error("released"));
+      await pending;
     }
   }
 });

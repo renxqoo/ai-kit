@@ -1,5 +1,18 @@
 import { InternalError, NetworkError } from "../errors/index.js";
 
+/** Observability callbacks cannot interrupt the protocol or each other. */
+export async function observe(callback: () => unknown) {
+  try {
+    await callback();
+  } catch {
+    // Best effort, including asynchronous observers.
+  }
+}
+
+export function observer<T>(notify?: (event: T) => unknown) {
+  return notify ? (event: T) => void observe(() => notify(event)) : undefined;
+}
+
 export function makeCancelledError(message: string, cause?: unknown): NetworkError {
   return new NetworkError({
     subtype: "cancelled",
@@ -7,6 +20,28 @@ export function makeCancelledError(message: string, cause?: unknown): NetworkErr
     retryable: false,
     ...(cause !== undefined ? { cause } : {}),
   });
+}
+
+/** Stop waiting for a shared or uncooperative operation. Keep observing its eventual rejection. */
+export async function waitWithSignal<T>(
+  pending: Promise<T>,
+  signal: AbortSignal | undefined,
+  message?: string,
+): Promise<T> {
+  if (!signal) return pending;
+  const result = Promise.withResolvers<T>();
+  // Settle synchronously on abort, even if the operation's own abort listener
+  // also rejects its promise during the same event.
+  const stop = () =>
+    result.reject(message ? makeCancelledError(message, signal.reason) : signal.reason);
+  pending.then(result.resolve, result.reject);
+  if (signal.aborted) stop();
+  else signal.addEventListener("abort", stop, { once: true });
+  try {
+    return await result.promise;
+  } finally {
+    signal.removeEventListener("abort", stop);
+  }
 }
 
 /** Sleep for `ms`, rejecting immediately with non-retryable `NetworkError("cancelled")` if `signal` aborts. */
@@ -33,7 +68,7 @@ export function sleepAbortable(
   });
 }
 
-export interface KeyedMutexAcquireOptions {
+interface KeyedMutexAcquireOptions {
   signal?: AbortSignal;
   /** High-resolution deadline (`performance.now()` epoch) by which the lock must be acquired. */
   deadlineMs?: number;
@@ -41,7 +76,7 @@ export interface KeyedMutexAcquireOptions {
   onTimeout?: () => Error;
 }
 
-export interface KeyedMutex {
+interface KeyedMutex {
   run<T>(key: string, fn: () => Promise<T> | T, options?: KeyedMutexAcquireOptions): Promise<T>;
 }
 
@@ -206,7 +241,7 @@ interface SingleflightEntry<T> {
   waiters: number;
 }
 
-export interface SingleflightGroup<T> {
+interface SingleflightGroup<T> {
   run(key: string, fn: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal): Promise<T>;
 }
 

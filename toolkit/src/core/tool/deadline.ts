@@ -1,17 +1,17 @@
 import { NetworkError, ValidationError } from "../errors/index.js";
-import { makeCancelledError } from "../store/concurrency.js";
+import { makeCancelledError, waitWithSignal } from "../store/concurrency.js";
 
 export interface ExecutionLimit {
   timeoutMs: number;
   onTimeout?: () => Error;
 }
 
-const maxTimer = 2_147_483_647;
+export const MAX_TIMER_MS = 2_147_483_647;
 export function duration(value: number, name: string) {
-  if (!Number.isInteger(value) || value <= 0 || value > maxTimer) {
+  if (!Number.isInteger(value) || value <= 0 || value > MAX_TIMER_MS) {
     throw new ValidationError({
       subtype: "invalid_argument",
-      message: `${name} must be an integer from 1 to ${maxTimer}`,
+      message: `${name} must be an integer from 1 to ${MAX_TIMER_MS}`,
     });
   }
   return value;
@@ -44,19 +44,15 @@ export async function withDeadline<T>(
   };
   const cancel = () => controller.abort(makeCancelledError("Operation cancelled", parent?.reason));
   const { signal } = controller;
-  const interrupted = Promise.withResolvers<never>();
-  const stop = () => interrupted.reject(signal.reason);
-  signal.addEventListener("abort", stop, { once: true });
   parent?.addEventListener("abort", cancel, { once: true });
   const timer = setTimeout(timeout, ms);
   try {
-    const result = await Promise.race([interrupted.promise, operation(signal)]);
+    const result = await waitWithSignal(operation(signal), signal);
     if (performance.now() >= deadline) timeout();
     signal.throwIfAborted();
     return result;
   } finally {
     clearTimeout(timer);
-    signal.removeEventListener("abort", stop);
     parent?.removeEventListener("abort", cancel);
   }
 }

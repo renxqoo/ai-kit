@@ -1,6 +1,8 @@
 import { InternalError } from "../errors/index.js";
 import { assertToolPolicy, assertValidToolName, deriveToolGroup } from "./contract.js";
-import { isPlainRecord, schemasAtValue } from "./validate.js";
+import { isPlainRecord } from "./json.js";
+import { assertInputSchema, freezeSchema } from "./schema-compiler.js";
+import { schemasAtValue } from "./schema.js";
 import type { ToolDescriptor } from "./types.js";
 
 export interface LocalToolFields {
@@ -28,8 +30,11 @@ export function localDescriptor(
 ): ToolDescriptor {
   assertValidToolName(name);
   assertToolPolicy(policy, name);
+  assertInputSchema(inputSchema, name);
+  const frozenSchema = freezeSchema(inputSchema);
+  assertInputSchema(frozenSchema, name);
   if (options.positionalArgs?.length) {
-    const schemas = [...schemasAtValue(inputSchema, inputSchema, false)];
+    const schemas = [...schemasAtValue(frozenSchema, frozenSchema, false)];
     for (const field of options.positionalArgs) {
       if (
         !schemas.some(
@@ -44,12 +49,16 @@ export function localDescriptor(
     }
   }
   const group = deriveToolGroup(name, options.group);
+  const frozenPolicy =
+    policy.mode === "write" && policy.sensitiveFields !== undefined
+      ? Object.freeze({ ...policy, sensitiveFields: Object.freeze([...policy.sensitiveFields]) })
+      : Object.freeze({ ...policy });
   return Object.freeze({
     name,
     ...(group ? { group } : {}),
     description: options.description ?? name,
-    inputSchema,
-    policy: Object.freeze({ ...policy }),
+    inputSchema: frozenSchema,
+    policy: frozenPolicy,
     source: "local" as const,
     ...(openWorld !== undefined ? { openWorld } : {}),
     ...(options.examples ? { examples: options.examples } : {}),

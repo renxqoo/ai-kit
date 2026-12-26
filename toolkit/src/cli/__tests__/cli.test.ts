@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import {
+  ApiError,
   createMemoryStore,
   createOAuth21Manager,
   createRuntime,
@@ -7,7 +8,7 @@ import {
   type CatalogProvider,
 } from "@myriosx/toolkit/core";
 import * as z from "zod";
-import { createCli, type CliIo } from "../index.js";
+import { createCli, matchToolRoute, type CliIo } from "../index.js";
 
 function createTestIo(opts?: { tty?: boolean; stdin?: string }): CliIo & {
   out: string;
@@ -71,6 +72,82 @@ describe("@myriosx/toolkit/cli", () => {
   const runtime = createRuntime({ tools: [listOrders, deleteOrder] });
   const cli = createCli({ name: "acme", version: "1.2.3", description: "Acme CLI", runtime });
 
+  it.each([true, false])(
+    "keeps the original API exit code for unreadable details (tty=%s)",
+    async (tty) => {
+      const app = createCli({
+        name: "demo",
+        tools: [
+          defineTool({
+            name: "find",
+            run() {
+              throw new ApiError({
+                subtype: "missing",
+                code: 404,
+                message: "Not found",
+                details: tty
+                  ? {
+                      get taskId() {
+                        throw new Error("detail unavailable");
+                      },
+                    }
+                  : { id: 42n },
+              });
+            },
+          }),
+        ],
+      });
+      const io = createTestIo({ tty });
+      expect(await app.execute(["find"], io)).toBe(1);
+      expect(io.out).toBe("");
+      if (tty) {
+        expect(io.err).toBe("Error [api/missing]: Not found\n");
+        return;
+      }
+      expect(JSON.parse(io.err)).toEqual({
+        ok: false,
+        error: { type: "api", subtype: "missing", code: 404, message: "Not found" },
+      });
+    },
+  );
+
+  it("preserves dotted and longest routes with long positional tails", () => {
+    const parent = { ...listOrders.descriptor, name: "orders" };
+    const items = { ...listOrders.descriptor, name: "orders.items" };
+    const tools = [parent, items, listOrders.descriptor];
+    const tail = Array.from({ length: 4000 }, (_, i) => String(i));
+    expect(matchToolRoute(["orders", "items", "list", ...tail], tools)).toEqual({
+      tool: listOrders.descriptor,
+      remaining: tail,
+    });
+    expect(matchToolRoute(["orders.items", "list"], tools)).toEqual({
+      tool: items,
+      remaining: ["list"],
+    });
+    expect(matchToolRoute(["--tool", "orders", "items"], tools)).toEqual({
+      tool: parent,
+      remaining: ["items"],
+    });
+  });
+
+  it("reports the runtime contract error for non-serializable results in both output modes", async () => {
+    const app = createCli({
+      name: "demo",
+      tools: [defineTool({ name: "read", run: () => ({ data: { id: 123n } }) })],
+    });
+    for (const tty of [false, true]) {
+      const io = createTestIo({ tty });
+      expect(await app.execute(["read"], io)).toBe(5);
+      expect(io.out).toBe("");
+      if (tty) expect(io.err).toContain("internal/contract_violation");
+      else
+        expect(JSON.parse(io.err)).toMatchObject({
+          ok: false,
+          error: { type: "internal", subtype: "contract_violation", retryable: false },
+        });
+    }
+  });
+
   it("renders version, help, tools list, and describe with trailing newlines", async () => {
     const io1 = createTestIo();
     expect(await cli.execute(["--version"], io1)).toBe(0);
@@ -130,6 +207,18 @@ describe("@myriosx/toolkit/cli", () => {
     expect(await cli.execute(["tools"], io)).toBe(0);
     expect(io.out).toContain("orders.items.list");
     expect(io.out).toContain("----");
+  });
+
+  it("keeps human output readable when a result has no table columns", async () => {
+    for (const data of [[{}, {}], [1, "two"], { total: 2 }]) {
+      const app = createCli({
+        name: "example",
+        tools: [defineTool({ name: "show", run: () => ({ data }) })],
+      });
+      const io = createTestIo({ tty: true });
+      expect(await app.execute(["show"], io)).toBe(0);
+      expect(io.out).toBe(JSON.stringify(data, null, 2) + "\n");
+    }
   });
 
   it("lists dynamic server tools in root `--help`, supports group help (`orders --help`), truncates large catalogs, and degrades gracefully offline/unauthenticated", async () => {

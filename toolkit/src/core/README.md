@@ -20,7 +20,7 @@ const result = await runtime.invoke({ tool: "hello.greet", input: { name: "Ada" 
 console.log(result.ok ? result.data : result.error.message);
 ```
 
-Use Bun for the full SDK, including local file locking and the OAuth loopback listener. The package ships ESM and TypeScript declarations. For stateless servers, import the `/core/runtime`, `/core/catalog`, `/core/store`, `/core/tool-contract` and `/core/auth-bearer` subpaths as needed.
+The OAuth manager supports browser callbacks on Bun and Node. The synchronous loopback listener and built-in keychain backend use Bun. Local locks use the built-in SQLite driver of the current runtime. The package ships ESM and TypeScript declarations. For stateless servers, import the `/core/runtime`, `/core/catalog`, `/core/store`, `/core/tool-contract` and `/core/auth-bearer` subpaths as needed.
 
 For provider-specific business results, use `resolveOutcome`. For background work, spread `...defineTask({ name, input, start, status, cancel })` into the runtime's tool list. Omit `cancel` for providers without cancellation. A start result can be queued. Use the wait tool for the completed result.
 

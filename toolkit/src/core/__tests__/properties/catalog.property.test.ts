@@ -8,6 +8,7 @@ import {
   createMemoryStore,
   createLruCacheStore,
   createRuntime,
+  defineTool,
   NetworkError,
   selectFromCatalog,
   type AuthIdentity,
@@ -481,4 +482,79 @@ it("M2: all cancellation subsets of four concurrent catalog callers preserve the
     expect(count).toBe(1);
     expect((await catalog.list(null)).version).toBe(cancelled === 15 ? "2" : "1");
   }
+});
+
+it("only a nonblank version identifies a catalog, independent of parser or former field names", async () => {
+  for (const custom of [true, false])
+    for (const alternate of [undefined, "ignored"]) {
+      for (const version of [undefined, null, "", "  ", 0, "current"]) {
+        const body = { version, catalogVersion: alternate, tools: [] };
+        const catalog = createHttpCatalog({
+          baseUrl,
+          fetch: async () => Response.json(body),
+          ...(custom
+            ? { parseResponse: () => body as { version: string; tools: ToolDescriptor[] } }
+            : {}),
+        });
+        if (version === "current") expect((await catalog.list(null)).version).toBe(version);
+        else
+          await expect(catalog.list(null)).rejects.toMatchObject({
+            subtype: "invalid_catalog_response",
+          });
+      }
+    }
+});
+
+it("a custom catalog cannot change the selected operation by reordering duplicates or installing a local tool", async () => {
+  for (const local of ["none", "different", "overlap"])
+    for (const reverse of [true, false]) {
+      const name = "orders.find";
+      const tools: ToolDescriptor[] = ["first", "last"].map((description) => ({
+        name,
+        description,
+        source: "remote",
+        policy: { mode: "read" },
+        inputSchema: {},
+      }));
+      if (reverse) tools.reverse();
+      let calls = 0;
+      const runtime = createRuntime({
+        tools:
+          local === "none"
+            ? []
+            : [
+                defineTool({
+                  name: local === "overlap" ? name : "other",
+                  run() {
+                    calls++;
+                    return { data: null };
+                  },
+                }),
+              ],
+        catalog: {
+          list: async () => ({ version: "1", tools, fetchedAt: 0 }),
+          get: async () => tools[0]!,
+          search: async () => tools,
+        },
+        invoker: {
+          async invoke() {
+            calls++;
+            return { data: null };
+          },
+        },
+      });
+      const error = { subtype: "invalid_catalog_response" };
+      await expect(runtime.listTools()).rejects.toMatchObject(error);
+      await expect(runtime.describeTool(name)).rejects.toMatchObject(error);
+      await expect(runtime.searchTools("orders")).rejects.toMatchObject(error);
+      await expect(runtime.catalog.search("orders", null)).rejects.toMatchObject(error);
+      expect(await runtime.invoke({ tool: name })).toMatchObject({ ok: false, error });
+      expect(calls).toBe(0);
+      tools.pop();
+      const expected = tools[0]!;
+      expect(await runtime.catalog.search("orders", null)).toEqual([expected]);
+      expect(await runtime.describeTool(name)).toBe(expected);
+      expect((await runtime.invoke({ tool: name })).ok).toBe(true);
+      expect(calls).toBe(1);
+    }
 });

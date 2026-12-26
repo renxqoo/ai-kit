@@ -2,6 +2,9 @@ import type { AuthIdentity } from "../tool/types.js";
 
 /** Context passed when resolving or refreshing credentials for an invocation. */
 export interface AuthResolveContext {
+  readonly discovery?: boolean;
+  readonly tool?: string;
+  readonly dryRun?: boolean;
   readonly signal?: AbortSignal;
 }
 
@@ -78,20 +81,23 @@ export interface OAuthUserProfile {
   raw?: Record<string, unknown>;
 }
 
-export interface StoredOAuthSession {
+export interface StoredSession {
   sessionId: string;
   accessToken: string;
   refreshToken?: string;
   expiresAt?: number;
   scopes: string[];
-  grantFlow: OAuthGrantFlow;
-  resource?: string;
   user?: {
     subject: string;
     name?: string;
     email?: string;
   };
   storedAt: number;
+}
+
+export interface StoredOAuthSession extends StoredSession {
+  grantFlow: OAuthGrantFlow;
+  resource?: string;
 }
 
 export interface StoredOAuthClient {

@@ -5,6 +5,8 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
+  readdirSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -46,8 +48,9 @@ function build(): Artifact {
   const dir = mkdtempSync(join(output, ".build-"));
   try {
     run([process.execPath, compiler, "-p", "tsconfig.npm.json", "--outDir", join(dir, "dist")]);
-    const { name, version, description, dependencies } = toolkit;
-    for (const [dep, spec] of Object.entries(dependencies)) {
+    const { name, version, description, dependencies, peerDependencies, peerDependenciesMeta } =
+      toolkit;
+    for (const [dep, spec] of Object.entries({ ...dependencies, ...peerDependencies })) {
       assert(!/^(workspace|link|file):/.test(spec), `Unresolved dependency: ${dep}`);
     }
     const exports = Object.fromEntries(
@@ -67,8 +70,11 @@ function build(): Artifact {
       main: exports["."]!.default,
       types: exports["."]!.types,
       exports,
+      bin: { "ai-kit": "./dist/ai-kit.js", "create-ai-kit": "./dist/create.js" },
       files: ["dist"],
       dependencies,
+      peerDependencies,
+      peerDependenciesMeta,
       publishConfig: { access: "public", registry },
     };
     copyFileSync(join(source, "README.md"), join(dir, "README.md"));
@@ -86,6 +92,8 @@ function build(): Artifact {
       );
     }
     assert(files.has("README.md") && files.has("LICENSE"), `Missing README or license for ${name}`);
+    assert(files.has("dist/ai-kit.js"), "Missing ai-kit executable");
+    assert(files.has("dist/create.js"), "Missing starter generator");
     for (const spec of Object.values(exports)) {
       for (const path of Object.values(spec))
         assert(files.has(path.slice(2)), `Missing ${name} export: ${path}`);
@@ -100,37 +108,215 @@ function build(): Artifact {
   }
 }
 
+const npmInstall = [
+  "npm",
+  "install",
+  "--no-audit",
+  "--no-fund",
+  "--prefer-offline",
+  "--ignore-scripts",
+];
+function checkConsumer(cwd: string, fixture: string) {
+  copyFileSync(join(root, "scripts/fixtures", fixture), join(cwd, "consumer.ts"));
+  run(
+    [
+      process.execPath,
+      compiler,
+      "--strict",
+      "--target",
+      "esnext",
+      "--module",
+      "nodenext",
+      "consumer.ts",
+    ],
+    cwd,
+  );
+}
+
+function expectMissingMcp(
+  runtime: string,
+  entry: string,
+  cwd: string,
+  expectedPeers: readonly string[],
+  ...args: string[]
+) {
+  const result = Bun.spawnSync([runtime, entry, "mcp", ...args, "--json"], {
+    cwd,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: 10000,
+  });
+  const err = result.stderr.toString();
+  assert.equal(result.exitCode, 2, err);
+  assert.equal(result.stdout.toString(), "");
+  const { error } = JSON.parse(err);
+  assert.equal(error.subtype, "missing_mcp_dependency", err);
+  assert.ok(expectedPeers.includes(error.details.dependency), err);
+  assert.ok(error.hint.includes(error.details.dependency), err);
+}
+
+function verifyCliOnly(file: string, generator: string, installer: "npm" | "bun") {
+  // Sibling, never child, of the full SDK installation. No peer can resolve
+  // through a parent project's node_modules.
+  const cwd = mkdtempSync(join(tmpdir(), "ai-kit-direct-"));
+  try {
+    const app = join(cwd, "direct");
+    run([generator, app, "--cli-only"], cwd, true);
+    const path = join(app, "package.json");
+    const project = JSON.parse(readFileSync(path, "utf8"));
+    assert.deepEqual(Object.keys(project.dependencies).sort(), [toolkit.name, "zod"]);
+    project.dependencies[toolkit.name] = "file:" + file;
+    writeFileSync(path, JSON.stringify(project));
+    run(
+      installer === "npm" ? npmInstall : [process.execPath, "install", "--ignore-scripts"],
+      app,
+      true,
+    );
+    const assertNoPeers = () => {
+      const modules = readdirSync(join(app, "node_modules"), {
+        recursive: true,
+        encoding: "utf8",
+      }).map((path) => path.replaceAll("\\", "/"));
+      for (const peer of Object.keys(toolkit.peerDependencies)) {
+        assert(
+          !modules.some((path) => path === peer || path.endsWith("/node_modules/" + peer)),
+          installer + " unexpectedly installed " + peer,
+        );
+      }
+    };
+    assertNoPeers();
+    checkConsumer(app, "cli-consumer.ts");
+    const cli = join(app, "node_modules/.bin/ai-kit");
+    assert.match(run([cli, "--help"], app, true), /doctor/);
+    run([cli, "init", "--base-url", "http://localhost:8787"], app, true);
+    writeFileSync(
+      join(app, "spec.yaml"),
+      "openapi: 3.1.0\npaths:\n  /users:\n    get: { operationId: listUsers }\n",
+    );
+    run([cli, "add", "spec.yaml"], app, true);
+    assert.match(run([cli, "users", "list", "--examples"], app, true), /ai-kit users list/);
+    const config = join(app, "ai-kit.config.json");
+    writeFileSync(
+      config,
+      JSON.stringify({ ...JSON.parse(readFileSync(config, "utf8")), authType: "basic" }),
+    );
+    function runAuth(runtime: string, ...args: string[]) {
+      const child = Bun.spawnSync([runtime, cli, "--no-env", "auth", ...args, "--json"], {
+        cwd: app,
+        stdin: new TextEncoder().encode("fixture-password\n"),
+        stdout: "pipe",
+        stderr: "pipe",
+        env: {
+          ...process.env,
+          AI_KIT_STATE_DIR: join(cwd, "state"),
+          AI_KIT_USERNAME: "",
+          AI_KIT_PASSWORD: "",
+          AI_KIT_TOKEN: "",
+        },
+      });
+      assert.equal(child.exitCode, 0, child.stderr.toString());
+      assert.doesNotMatch(child.stdout.toString(), /fixture-password/);
+      return JSON.parse(child.stdout.toString()).data;
+    }
+    for (const runtime of ["node", process.execPath]) {
+      const other = runtime === "node" ? process.execPath : "node";
+      assert.equal(
+        runAuth(runtime, "login", "--username", "fixture", "--password-stdin").authenticated,
+        true,
+      );
+      assert.equal(runAuth(other, "status").authenticated, true);
+      assert.equal(runAuth(other, "logout").cleared, true);
+      assert.equal(runAuth(runtime, "status").authenticated, false);
+      assert.match(run([runtime, cli, "mcp", "--help"], app, true), /mcp/);
+      expectMissingMcp(runtime, cli, app, ["@modelcontextprotocol/sdk"]);
+      expectMissingMcp(runtime, cli, app, ["@modelcontextprotocol/sdk"], "test");
+      const help = run([runtime, "cli.mjs", "--help"], app, true);
+      assert.match(help, /users get/);
+      assert.doesNotMatch(help, /\bmcp\b/i);
+      const result = run([runtime, "consumer.js"], app, true);
+      assert.deepEqual(JSON.parse(result), { ok: true, source: "users.get", data: { id: "42" } });
+    }
+    run(
+      [process.execPath, "build", "cli.mjs", "--target=bun", "--outfile", "bundle.js"],
+      app,
+      true,
+    );
+    assertNoPeers();
+    console.log(
+      "Checked isolated " +
+        installer +
+        " CLI install, types, bundling and direct HTTP calls without MCP.",
+    );
+    if (installer === "npm") {
+      // Adding just the SDK enables protocol startup and self-test. Desktop editing stays optional.
+      run(
+        [
+          ...npmInstall,
+          "@modelcontextprotocol/sdk@" + toolkit.peerDependencies["@modelcontextprotocol/sdk"],
+        ],
+        app,
+        true,
+      );
+      for (const runtime of ["node", process.execPath]) {
+        assert.deepEqual(
+          JSON.parse(run([runtime, cli, "mcp", "test", "--json"], app, true)).data.tools,
+          ["users_list"],
+        );
+        expectMissingMcp(runtime, cli, app, ["jsonc-parser", "smol-toml"], "config");
+      }
+      console.log("Checked project stdio with only the optional protocol SDK.");
+    }
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
 function verify({ file, entries }: Artifact) {
   const cwd = mkdtempSync(join(tmpdir(), "ai-kit-npm-"));
   try {
-    writeFileSync(join(cwd, "package.json"), JSON.stringify({ private: true, type: "module" }));
-    run(
-      [
-        "npm",
-        "install",
-        "--no-audit",
-        "--no-fund",
-        "--prefer-offline",
-        "--ignore-scripts",
-        "zod@^4",
-        file,
-      ],
-      cwd,
+    writeFileSync(
+      join(cwd, "package.json"),
+      JSON.stringify({
+        private: true,
+        type: "module",
+        dependencies: { ...toolkit.peerDependencies, zod: "^4", [toolkit.name]: "file:" + file },
+      }),
     );
-    copyFileSync(join(root, "scripts/fixtures/npm-consumer.ts"), join(cwd, "consumer.ts"));
-    run(
-      [
-        process.execPath,
-        compiler,
-        "--strict",
-        "--target",
-        "esnext",
-        "--module",
-        "nodenext",
-        "consumer.ts",
-      ],
-      cwd,
+    run(npmInstall, cwd);
+    const generator = join(cwd, "node_modules/.bin/create-ai-kit");
+    for (const installer of ["npm", "bun"] as const) verifyCliOnly(file, generator, installer);
+    const projectCli = join(cwd, "node_modules/.bin/ai-kit");
+    run([projectCli, "init", "--base-url", "http://127.0.0.1:8787"], cwd, true);
+    writeFileSync(
+      join(cwd, "openapi.yaml"),
+      "openapi: 3.1.0\npaths:\n  /reports:\n    get: { operationId: listReports }\n",
     );
+    run([projectCli, "add", "openapi.yaml"], cwd, true);
+    for (const runtime of ["node", process.execPath]) {
+      const config = JSON.parse(
+        run([runtime, projectCli, "mcp", "config", "--client", "cursor", "--json"], cwd, true),
+      );
+      const launch = config.data.mcpServers["ai-kit"];
+      assert.deepEqual(launch.args.slice(1), [
+        "--config",
+        realpathSync(join(cwd, "ai-kit.config.json")),
+        "--no-env",
+        "mcp",
+      ]);
+      const test = JSON.parse(run([launch.command, ...launch.args, "test", "--json"], root, true));
+      assert.deepEqual(test.data, { connected: true, count: 1, tools: ["reports_list"] });
+    }
+    for (const template of ["sdk", "http", "openapi"]) {
+      run([generator, template, "--template", template], cwd, true);
+      const entry = join(cwd, template, "cli.mjs");
+      for (const runtime of ["node", process.execPath]) {
+        const result = run([runtime, entry, "tools", "--json"], cwd, true);
+        const tool = template === "sdk" ? "text.hex" : "users.get";
+        assert(JSON.parse(result).data.some((entry: { name: string }) => entry.name === tool));
+      }
+    }
+    checkConsumer(cwd, "npm-consumer.ts");
     for (const runtime of ["node", process.execPath]) {
       const result = run([runtime, "consumer.js", ...entries], cwd, true);
       assert.deepEqual(JSON.parse(result), {

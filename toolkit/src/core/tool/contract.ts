@@ -1,3 +1,5 @@
+import { hasControlChars } from "../http/encoding.js";
+export { hasControlChars };
 import { InternalError, ValidationError } from "../errors/index.js";
 import type { HttpMethod } from "../http/types.js";
 import type {
@@ -7,7 +9,7 @@ import type {
   ToolPolicy,
   WritePolicy,
 } from "./types.js";
-import { isPlainRecord } from "./validate.js";
+import { isPlainRecord } from "./json.js";
 
 const TOOL_NAME_PATTERN = /^[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*$/;
 const SAFE_IDEMPOTENCY_HEADER = /^(?:idempotency-key|x-[a-z0-9][a-z0-9-]*)$/i;
@@ -29,6 +31,16 @@ const FORBIDDEN_HEADERS = new Set([
   "x-original-url",
   "x-rewrite-url",
 ]);
+export function isInputHeader(name: string) {
+  return (
+    /^[a-zA-Z0-9-]+$/.test(name) &&
+    !FORBIDDEN_HEADERS.has(name.toLowerCase()) &&
+    !/^(?:content-length|transfer-encoding|connection|idempotency-key|upgrade|trailer|te)$/i.test(
+      name,
+    )
+  );
+}
+
 const ALLOWED_HTTP_METHODS = new Set<HttpMethod>(["GET", "POST", "PUT", "PATCH", "DELETE"]);
 const MAX_DECODE_PASSES = 8;
 
@@ -119,10 +131,23 @@ export function assertToolPolicy(
   }
 }
 
+const verifiedDescriptors = new WeakSet<ToolDescriptor>();
+
+function isFrozenExecutionDescriptor(tool: ToolDescriptor): boolean {
+  if (!Object.isFrozen(tool) || !Object.isFrozen(tool.policy)) return false;
+  if (tool.policy.mode === "write" && tool.policy.sensitiveFields !== undefined) {
+    if (!Object.isFrozen(tool.policy.sensitiveFields)) return false;
+  }
+  if (tool.http !== undefined && !Object.isFrozen(tool.http)) return false;
+  return true;
+}
+
 /** Check descriptors supplied directly by JavaScript callers and custom providers. */
 export function assertExecutionPolicy(tool: ToolDescriptor): void {
+  if (verifiedDescriptors.has(tool)) return;
   assertToolPolicy(tool.policy, tool.name);
   if (tool.http !== undefined) validateRemoteHttpBinding(tool.name, tool.http, tool.policy);
+  if (isFrozenExecutionDescriptor(tool)) verifiedDescriptors.add(tool);
 }
 
 /** Validate that a caller-supplied HTTP header value (e.g. `idempotencyKey`) contains only printable ASCII without CR/LF/tabs. */
@@ -144,6 +169,11 @@ export function assertSafeHeaderValue(value: string, param = "header"): void {
       });
     }
   }
+}
+
+export function normalizeIdempotencyKey(key: string): string {
+  assertSafeHeaderValue(key, "idempotencyKey");
+  return key.trim();
 }
 
 export function deriveToolGroup(name: string, explicitGroup?: string): string | undefined {
@@ -207,15 +237,7 @@ export function validateRemoteHttpBinding(
   };
 }
 
-export function hasControlChars(text: string): boolean {
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code <= 0x1f || code === 0x7f) return true;
-  }
-  return false;
-}
-
-function isSafeRemotePath(path: string): boolean {
+export function isSafeRemotePath(path: string): boolean {
   if (
     !path.startsWith("/") ||
     path.startsWith("//") ||
@@ -258,4 +280,22 @@ function isSafeRemotePath(path: string): boolean {
     if (!converged) return false;
   }
   return true;
+}
+
+export function toKebabCase(name: string): string {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
+    .replace(/_/g, "-")
+    .toLowerCase();
+}
+
+export function checkReadRetries(retries: number | undefined) {
+  if (retries === undefined) return 0;
+  if (!Number.isInteger(retries) || retries < 0 || retries > 3) {
+    throw new InternalError({
+      subtype: "invalid_policy",
+      message: "retries must be an integer from 0 to 3",
+    });
+  }
+  return retries;
 }

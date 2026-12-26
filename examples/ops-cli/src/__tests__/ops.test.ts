@@ -108,26 +108,48 @@ test("independent CLI processes serialize changes, preserve failed attempts and 
   }
 });
 
-test("older padded operation keys still replay successes and failed health checks", async () => {
-  for (const version of ["v1.1.0", "v1.3.0-rc.1"]) {
-    const store = createMemoryStore();
-    const { runtime } = createOpsCli(store);
-    const input = { env: "prod", version };
-    const apply = (idempotencyKey: string) =>
-      runtime.invoke({ tool: "deploy", input, confirmed: true, idempotencyKey });
-    await apply("key");
-    const journal = (await store.get<{ events: { key: string }[] }>("prod"))!;
-    journal.events[0]!.key = " key  ";
-    await store.set("prod", journal);
-    for (const key of ["key", " key", "key  "]) {
-      const result = await apply(key);
-      expect(result.ok).toBe(version === "v1.1.0");
-      expect(result.ok ? result.data : result.error.details).toMatchObject({
-        revision: 1,
-        replayed: true,
-      });
-      expect(await store.get("prod")).toEqual(journal);
+test("only canonical keys are stored and replayed across caller spellings", async () => {
+  const keys = ["key", " key", "key  ", "  key  "];
+  for (const version of ["v1.1.0", "v1.3.0-rc.1"])
+    for (const first of keys) {
+      const store = createMemoryStore();
+      const { runtime } = createOpsCli(store);
+      const input = { env: "prod", version };
+      const apply = (idempotencyKey: string) =>
+        runtime.invoke({ tool: "deploy", input, confirmed: true, idempotencyKey });
+      for (const [i, key] of [first, ...keys].entries()) {
+        const result = await apply(key);
+        expect(result.ok).toBe(version === "v1.1.0");
+        expect(result.ok ? result.data : result.error.details).toMatchObject({
+          revision: 1,
+          replayed: i > 0,
+        });
+        const journal = await store.get<{ events: { key: string }[] }>("prod");
+        expect(journal?.events.map((e) => e.key)).toEqual(["key"]);
+      }
     }
+});
+
+test("a journal with a noncanonical key stops the write before another action", async () => {
+  const store = createMemoryStore();
+  const { runtime } = createOpsCli(store);
+  const apply = (version: string) =>
+    runtime.invoke({
+      tool: "deploy",
+      input: { env: "prod", version },
+      confirmed: true,
+      idempotencyKey: "key",
+    });
+  await apply("v1.1.0");
+  const journal = (await store.get<{ events: { key: string }[] }>("prod"))!;
+  for (const bad of [" key", "key ", ""]) {
+    journal.events[0]!.key = bad;
+    await store.set("prod", journal);
+    expect(await apply("v1.2.0")).toMatchObject({
+      ok: false,
+      error: { subtype: "invalid_journal" },
+    });
+    expect(await store.get("prod")).toEqual(journal);
   }
 });
 

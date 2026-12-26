@@ -17,14 +17,14 @@ import { runIdempotent } from "@myriosx/toolkit/core/runtime";
 import { createMemoryStore } from "@myriosx/toolkit/core/store";
 import { isPlainRecord, validateToolInput, type ToolDescriptor } from "@myriosx/toolkit/core/tool";
 
-export interface DemoAccount {
+interface DemoAccount {
   subject: string;
   name: string;
   email: string;
   role: "admin" | "viewer";
 }
 
-export interface DemoDoc {
+interface DemoDoc {
   id: string;
   title: string;
   author: string;
@@ -34,7 +34,7 @@ export interface DemoDoc {
   updatedAt: string;
 }
 
-export interface DemoOrder {
+interface DemoOrder {
   id: string;
   customer: string;
   item: string;
@@ -42,7 +42,7 @@ export interface DemoOrder {
   status: "paid" | "pending" | "refunded";
 }
 
-export interface StartMockGatewayOptions {
+interface StartMockGatewayOptions {
   hostname?: string;
   port?: number;
   /** Automatically approve device-code requests as this account (useful for automated scripts/tests). */
@@ -51,10 +51,8 @@ export interface StartMockGatewayOptions {
   onToolsChanged?: (subject: string) => Promise<void> | void;
 }
 
-export interface MockGatewayHandle {
+interface MockGatewayHandle {
   readonly baseUrl: string;
-  readonly port: number;
-  readonly accounts: Readonly<Record<string, DemoAccount>>;
   /** Mint a real signed ES256 JWT for testing multi-tenant clients (e.g. Remote MCP). */
   issueTokenFor(
     subject: "alice" | "bob",
@@ -1000,8 +998,6 @@ label{display:block;margin:8px 0}</style></head><body>
 
   return {
     baseUrl,
-    port: server.port ?? requestedPort,
-    accounts: ACCOUNTS,
     async issueTokenFor(subject, opts) {
       const minted = await mintSessionTokens(subject, opts);
       return { accessToken: minted.accessToken, refreshToken: minted.refreshToken };

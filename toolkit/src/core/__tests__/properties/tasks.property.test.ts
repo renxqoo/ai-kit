@@ -590,3 +590,66 @@ it("a stuck observer cannot hide the result or starve other observers", async ()
     hold.resolve();
   }
 });
+
+it("observer failures cannot change a completed operation or restart a poll", async () => {
+  for (const failure of ["throw", "reject", "pending"]) {
+    const events: string[] = [];
+    function notify(channel: string) {
+      events.push(channel);
+      if (failure === "throw") throw new Error("observer failed");
+      if (failure === "reject") return Promise.reject(new Error("observer failed"));
+      return new Promise<void>(() => {});
+    }
+    const runtime = createRuntime({
+      baseUrl: "https://provider.example",
+      tools: [
+        defineTool({
+          name: "save",
+          policy: { mode: "write" },
+          async run(ctx) {
+            await ctx.http.post("/save", {});
+            ctx.onProgress?.({ id: "x", state: "succeeded" });
+            return { data: { saved: true } };
+          },
+        }),
+      ],
+      fetch: async () => {
+        events.push("commit");
+        return Response.json({});
+      },
+      plugins: [
+        {
+          name: "audit",
+          onSettled({ ok, attempts }) {
+            events.push("audit " + ok + " " + attempts);
+          },
+        },
+      ],
+    });
+    const result = await runtime.invoke({
+      tool: "save",
+      onHttp: () => notify("http"),
+      onProgress: () => notify("progress"),
+    });
+    expect(result).toMatchObject({ ok: true, data: { saved: true } });
+    expect(events).toEqual(["commit", "http", "progress", "audit true 1"]);
+    let polls = 0;
+    const output = await waitForTask({
+      id: "x",
+      intervalMs: 1,
+      timeoutMs: 1000,
+      status: () =>
+        ++polls < 3
+          ? { id: "x", state: "running", progress: 10 }
+          : { id: "x", state: "succeeded", data: { done: true } },
+      onProgress(event) {
+        const state = event.state;
+        event.progress = 90;
+        return notify(state);
+      },
+    });
+    expect(output.data).toEqual({ done: true });
+    expect(polls).toBe(3);
+    expect(events.slice(4)).toEqual(["running", "succeeded"]);
+  }
+});

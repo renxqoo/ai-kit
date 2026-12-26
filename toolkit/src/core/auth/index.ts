@@ -1,13 +1,8 @@
-export * from "./types.js";
+export * from "./bearer-entry.js";
 export { generateCodeVerifier, computeCodeChallenge, generateState } from "./pkce.js";
 export { startLoopbackCallbackServer } from "./callback-server.js";
 export type { LoopbackCallbackHandle, LoopbackCallbackOptions } from "./callback-server.js";
-export {
-  assertSafeOAuthUrl,
-  buildWwwAuthenticateHeader,
-  createProtectedResourceMetadata,
-  OAuth21Client,
-} from "./client.js";
+export { OAuth21Client } from "./client.js";
 export type {
   ClientRegistrationRequest,
   ClientRegistrationResponse,
@@ -22,14 +17,3 @@ export type {
   OAuth21Manager,
   OAuth21ManagerOptions,
 } from "./session.js";
-export {
-  createIntrospectionVerifier,
-  createJwksBearerVerifier,
-  createRequestBearerResolver,
-  extractBearerToken,
-} from "./bearer.js";
-export type {
-  BearerTokenVerifier,
-  IntrospectionVerifierOptions,
-  JwksVerifierOptions,
-} from "./bearer.js";

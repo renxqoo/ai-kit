@@ -1,0 +1,9 @@
+{
+  "name": "toolkit-example-users-cli",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@myriosx/toolkit": "workspace:*",
+    "zod": "^4.0.0"
+  }
+}

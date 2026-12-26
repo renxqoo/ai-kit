@@ -1,7 +1,10 @@
+import { spawn } from "node:child_process";
 import { assertSafeOAuthUrl, type OAuthGrantFlow } from "../core/auth/index.js";
 import { ValidationError } from "../core/errors/index.js";
 import type { StructuredData } from "../core/tool/contract-entry.js";
-import { assertNoExtraArgs, duplicateArgument, parseBool } from "./argv.js";
+import { assertNoExtraArgs } from "./argv.js";
+import { duplicateArgument } from "./flags.js";
+import { parseBool } from "./coercion.js";
 import type { CliIo, CreateCliOptions } from "./types.js";
 
 const AUTH_SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
@@ -10,8 +13,23 @@ const AUTH_SUBCOMMAND_USAGE: Readonly<Record<string, string>> = {
   status: "status",
   logout: "logout",
   register:
-    "register [--token <initialAccessToken>] [--name <clientName>] [--flow <flow>] [--redirect-uri <uri>]",
+    "register [--token-stdin|--token <initialAccessToken>] [--name <clientName>] [--flow <flow>] [--redirect-uri <uri>]",
 };
+
+async function readCredential(io: CliIo, signal?: AbortSignal) {
+  if (!io.stdin || io.stdin.isTTY)
+    throw new ValidationError({
+      subtype: "missing_required",
+      message: "Pipe the credential on standard input",
+    });
+  const secret = (await io.stdin.readAll(signal)).replace(/\r?\n$/, "");
+  if (!secret)
+    throw new ValidationError({
+      subtype: "missing_required",
+      message: "The piped credential is empty",
+    });
+  return secret;
+}
 
 export async function handleAuth(
   options: Pick<CreateCliOptions, "name" | "authManager" | "openBrowser">,
@@ -30,18 +48,33 @@ export async function handleAuth(
   }
 
   const [sub, ...rest] = args;
+  const project = "kind" in auth ? auth : undefined;
+  const usage: Record<string, string> = project
+    ? {
+        login: project.isOAuth
+          ? AUTH_SUBCOMMAND_USAGE.login + " [--account name]"
+          : "login [--account name] [--username name] [--password-stdin|--token-stdin]",
+        status: "status [--account name]",
+        logout: "logout [--account name]",
+        list: "list",
+        switch: "switch <account>",
+        ...(project.isOAuth ? { register: AUTH_SUBCOMMAND_USAGE.register! } : {}),
+      }
+    : AUTH_SUBCOMMAND_USAGE;
   if (!sub || sub === "-h" || sub === "--help") {
     io.stdout.write(
-      `Usage: ${options.name} auth <login|status|logout|register>\n` +
-        `  ${AUTH_SUBCOMMAND_USAGE.login}\n` +
-        `  ${AUTH_SUBCOMMAND_USAGE.status}\n` +
-        `  ${AUTH_SUBCOMMAND_USAGE.logout}\n` +
-        `  ${AUTH_SUBCOMMAND_USAGE.register}\n`,
+      "Usage: " +
+        options.name +
+        " auth <" +
+        Object.keys(usage).join("|") +
+        ">\n  " +
+        Object.values(usage).join("\n  ") +
+        "\n",
     );
     return;
   }
 
-  if (!Object.hasOwn(AUTH_SUBCOMMAND_USAGE, sub)) {
+  if (!Object.hasOwn(usage, sub)) {
     throw new ValidationError({
       subtype: "unknown_command",
       message: `Unknown auth subcommand "${sub}"`,
@@ -50,10 +83,22 @@ export async function handleAuth(
   }
 
   if (rest.includes("-h") || rest.includes("--help")) {
-    io.stdout.write(`Usage: ${options.name} auth ${AUTH_SUBCOMMAND_USAGE[sub]}\n`);
+    io.stdout.write(`Usage: ${options.name} auth ${usage[sub]}\n`);
     return;
   }
 
+  if (project && sub === "list") {
+    assertNoExtraArgs(rest, options.name + " auth list");
+    return project.list();
+  }
+  if (project && sub === "switch") {
+    if (rest.length !== 1)
+      throw new ValidationError({
+        subtype: "invalid_argument",
+        message: "Supply one account name",
+      });
+    return project.switchAccount(rest[0]!);
+  }
   if (sub === "status") {
     assertNoExtraArgs(rest, `${options.name} auth status`);
     return { ...(await auth.status()) };
@@ -65,16 +110,47 @@ export async function handleAuth(
   }
 
   if (sub === "register") {
-    const parsed = parseSimpleFlags(rest, ["token", "name", "flow", "redirect-uri"]);
+    const parsed = parseSimpleFlags(
+      rest,
+      ["token", "name", "flow", "redirect-uri"],
+      ["token-stdin"],
+    );
+    const piped = parseBool(parsed["token-stdin"] ?? "false", "--token-stdin");
+    if (piped && parsed.token)
+      throw new ValidationError({
+        subtype: "conflicting_input",
+        message: "Choose a single registration token source",
+      });
     const flow = parseFlowArg(parsed.flow);
     const client = await auth.register({
-      initialAccessToken: parsed.token,
+      initialAccessToken: piped ? await readCredential(io, signal) : parsed.token,
       clientName: parsed.name ?? options.name,
       flow,
       redirectUris: parsed["redirect-uri"] ? [parsed["redirect-uri"]] : undefined,
       signal,
     });
     return { registered: true, clientId: client.clientId };
+  }
+
+  if (project && !project.isOAuth) {
+    const parsed = parseSimpleFlags(rest, ["username"], ["password-stdin", "token-stdin"]);
+    const password = parseBool(parsed["password-stdin"] ?? "false", "--password-stdin");
+    const token = parseBool(parsed["token-stdin"] ?? "false", "--token-stdin");
+    if (password && token)
+      throw new ValidationError({
+        subtype: "conflicting_input",
+        message: "Choose one stdin credential",
+      });
+    const secret = password || token ? await readCredential(io, signal) : undefined;
+    const login = await project.login({
+      signal,
+      username: parsed.username,
+      password: password ? secret : undefined,
+      token: token ? secret : undefined,
+    });
+    if (login.status !== "authenticated")
+      throw new ValidationError({ subtype: "invalid_flow", message: "Unexpected pending login" });
+    return project.status();
   }
 
   // sub === "login"
@@ -125,6 +201,7 @@ export async function handleAuth(
     }
     return { ...res.device };
   }
+  if (project) return { ...(await project.status()), flow: res.flow };
   return {
     authenticated: true,
     flow: res.flow,
@@ -145,15 +222,8 @@ function parseFlowArg(flow: string | undefined): OAuthGrantFlow | undefined {
 }
 
 function parsePortArg(raw: string): number {
-  if (!/^\d+$/.test(raw)) {
-    throw new ValidationError({
-      subtype: "invalid_port",
-      message: `--port must be an integer between 0 and 65535`,
-      details: { param: "--port" },
-    });
-  }
   const port = Number(raw);
-  if (!Number.isInteger(port) || port < 0 || port > 65535) {
+  if (!/^\d+$/.test(raw) || port > 65535) {
     throw new ValidationError({
       subtype: "invalid_port",
       message: `--port must be an integer between 0 and 65535`,
@@ -177,7 +247,7 @@ function parseSimpleFlags(
     if (!token.startsWith("--")) {
       throw new ValidationError({
         subtype: "unexpected_argument",
-        message: `Unexpected argument "${token}"`,
+        message: "Unexpected positional authentication argument",
       });
     }
     const eq = token.indexOf("=");
@@ -219,26 +289,27 @@ function openSystemBrowser(rawUrl: string): void {
   }
 
   try {
-    if (process.platform === "win32") {
-      // Pass URL strictly via environment variable — NEVER through `cmd /c start`, which splits on `&` and allows shell injection.
-      Bun.spawn(
-        [
-          "powershell.exe",
+    const windows = process.platform === "win32";
+    // Keep the URL out of shell source, including PowerShell command strings.
+    const program = windows
+      ? "powershell.exe"
+      : process.platform === "darwin"
+        ? "open"
+        : "xdg-open";
+    const args = windows
+      ? [
           "-NoProfile",
           "-NonInteractive",
           "-Command",
           "Start-Process -FilePath $env:AI_KIT_AUTH_URL",
-        ],
-        {
-          env: { ...process.env, AI_KIT_AUTH_URL: safeUrl },
-          stdout: "ignore",
-          stderr: "ignore",
-        },
-      );
-      return;
-    }
-    const cmd = process.platform === "darwin" ? ["open", safeUrl] : ["xdg-open", safeUrl];
-    Bun.spawn(cmd, { stdout: "ignore", stderr: "ignore" });
+        ]
+      : [safeUrl];
+    const child = spawn(program, args, {
+      stdio: "ignore",
+      env: windows ? { ...process.env, AI_KIT_AUTH_URL: safeUrl } : process.env,
+    });
+    child.on("error", () => {});
+    child.unref();
   } catch {
     // Ignore when system browser launcher is unavailable (URL is already printed to stderr).
   }

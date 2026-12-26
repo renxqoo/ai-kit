@@ -40,7 +40,11 @@ const journal = z.object({
       at: z.string(),
       status: z.enum(["succeeded", "rolled_back"]),
       probe: z.string(),
-      key: z.string().optional(),
+      key: z
+        .string()
+        .min(1)
+        .refine((key) => key === key.trim())
+        .optional(),
       request: z.string().optional(),
     }),
   ),
@@ -137,8 +141,7 @@ export function createDeployments(store: TransactionalStore) {
         env,
         async (tx) => {
           const state = snapshot(tx.read());
-          // Older journals stored the untrimmed CLI argument.
-          const existing = key ? state.events.findIndex((event) => event.key?.trim() === key) : -1;
+          const existing = key ? state.events.findIndex((event) => event.key === key) : -1;
           if (existing >= 0) {
             const event = state.events[existing]!;
             if (event.request !== request) {

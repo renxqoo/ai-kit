@@ -1,4 +1,3 @@
-import type { Database } from "bun:sqlite";
 import { chmodSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { InternalError } from "../errors/index.js";
@@ -14,7 +13,7 @@ export interface SqliteLockOptions {
 const intraProcessMutex = createKeyedMutex();
 
 /**
- * Cross-process exclusive lock backed by Bun's built-in `bun:sqlite` plus an abort/deadline-aware
+ * Cross-process exclusive lock backed by the runtime's built-in SQLite plus an abort/deadline-aware
  * intra-process mutex. The OS automatically releases the lock if the owning process exits or is killed.
  */
 export async function withSqliteLock<T>(
@@ -37,14 +36,6 @@ export async function withSqliteLock<T>(
     throw makeCancelledError("Lock acquisition cancelled", signal.reason);
   }
 
-  // Stateless consumers must be able to import the SDK without loading Bun's native store.
-  if (typeof Bun === "undefined") {
-    throw new InternalError({
-      subtype: "bun_required",
-      message:
-        "File storage requires Bun. Use createMemoryStore() or provide a transactional store.",
-    });
-  }
   const deadline = performance.now() + timeoutMs;
   const makeTimeoutError = () =>
     new InternalError({
@@ -59,7 +50,6 @@ export async function withSqliteLock<T>(
   return intraProcessMutex.run(
     lockPath,
     async () => {
-      const { Database } = await import("bun:sqlite");
       mkdirSync(dir, { recursive: true, mode: 0o700 });
       try {
         chmodSync(dir, 0o700);
@@ -67,7 +57,10 @@ export async function withSqliteLock<T>(
         // Non-POSIX filesystems ignore chmod.
       }
 
-      const db = new Database(lockPath, { create: true });
+      const db =
+        typeof Bun === "undefined"
+          ? openNodeLock(lockPath)
+          : new (await import("bun:sqlite")).Database(lockPath, { create: true });
       let acquired = false;
 
       try {
@@ -76,7 +69,7 @@ export async function withSqliteLock<T>(
         } catch {
           // Non-POSIX ignore.
         }
-        db.run("PRAGMA busy_timeout = 0");
+        db.exec("PRAGMA busy_timeout = 0");
 
         while (true) {
           if (signal?.aborted) {
@@ -101,7 +94,7 @@ export async function withSqliteLock<T>(
       } finally {
         if (acquired) {
           try {
-            db.run("ROLLBACK");
+            db.exec("ROLLBACK");
           } catch {
             // Ignore if already rolled back.
           }
@@ -122,13 +115,25 @@ export async function withSqliteLock<T>(
   );
 }
 
-function tryBeginImmediate(db: Database): boolean {
+function openNodeLock(path: string) {
+  const sqlite = process.getBuiltinModule?.("node:sqlite") as
+    typeof import("node:sqlite") | undefined;
+  if (!sqlite)
+    throw new InternalError({
+      subtype: "sqlite_required",
+      message: "Local sessions require Bun or Node.js with built-in SQLite",
+    });
+  return new sqlite.DatabaseSync(path);
+}
+
+function tryBeginImmediate(db: { exec(sql: string): unknown }): boolean {
   try {
-    db.run("BEGIN IMMEDIATE");
+    db.exec("BEGIN IMMEDIATE");
     return true;
   } catch (error) {
     const code = (error as { code?: string } | null)?.code;
-    const errno = (error as { errno?: number } | null)?.errno;
+    const detail = error as { errno?: number; errcode?: number } | null;
+    const errno = detail?.errno ?? detail?.errcode;
     if (
       code === "SQLITE_BUSY" ||
       code === "SQLITE_LOCKED" ||

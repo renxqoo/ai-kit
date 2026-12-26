@@ -1,7 +1,8 @@
+import { assertInputSchema } from "../tool/schema-compiler.js";
 import { createCatalogCache } from "./cache.js";
-import { selectFromCatalog } from "./lookup.js";
+import { assertUniqueNames, catalogQueries } from "./lookup.js";
 import { ApiError, InternalError, NetworkError } from "../errors/index.js";
-import { classifyHttpError, createHttpClient, type FetchLike } from "../http/client.js";
+import { classifyHttpError, createHttpClient, type FetchLike } from "../http/index.js";
 import { createSingleflight, makeCancelledError } from "../store/concurrency.js";
 import type { KeyValueStore } from "../store/types.js";
 import {
@@ -10,8 +11,7 @@ import {
   deriveToolGroup,
   validateRemoteHttpBinding,
 } from "../tool/contract.js";
-import { filterToolsByQuery } from "../tool/search.js";
-import { isPlainRecord } from "../tool/validate.js";
+import { isPlainRecord } from "../tool/json.js";
 import type { AuthIdentity, ToolDescriptor } from "../tool/types.js";
 import type { CatalogProvider, CatalogQueryOptions, CatalogSnapshot } from "./types.js";
 
@@ -134,18 +134,7 @@ export function createHttpCatalog(options: HttpCatalogOptions): CatalogProvider 
     gateway: { baseUrl: normalizedBase, fetch: options.fetch },
     list,
     invalidate: cache.invalidate,
-    async get(name, auth, opts) {
-      const { match } = await selectFromCatalog(
-        (refresh) => list(auth, { ...opts, refresh }),
-        (tools) => tools.find((t) => t.name === name),
-        { refresh: opts?.refresh },
-      );
-      return match;
-    },
-    async search(query, auth, opts) {
-      const snapshot = await list(auth, opts);
-      return filterToolsByQuery(snapshot.tools, query);
-    },
+    ...catalogQueries(list),
   };
 }
 
@@ -168,25 +157,15 @@ function parseCatalogResponse(data: unknown, parse?: HttpCatalogOptions["parseRe
       message: "Expected a catalog object with a tools array",
     });
   }
-  const version = parse ? payload.version : (payload.version ?? payload.catalogVersion ?? "1");
-  if (typeof version !== "string" || !version) {
+  const version = payload.version;
+  if (typeof version !== "string" || !version.trim()) {
     throw new InternalError({
       subtype: "invalid_catalog_response",
       message: "Expected a nonempty catalog version",
     });
   }
-  const names = new Set<string>();
-  const tools = payload.tools.map((raw, index) => {
-    const tool = normalizeRemoteTool(raw, index, !!parse);
-    if (names.has(tool.name)) {
-      throw new InternalError({
-        subtype: "invalid_catalog_response",
-        message: `Duplicate catalog tool name "${tool.name}"`,
-      });
-    }
-    names.add(tool.name);
-    return tool;
-  });
+  const tools = payload.tools.map((raw, index) => normalizeRemoteTool(raw, index, !!parse));
+  assertUniqueNames(tools);
   return { version, tools };
 }
 
@@ -215,15 +194,7 @@ function normalizeRemoteTool(raw: unknown, index: number, custom: boolean): Tool
   const description = typeof raw.description === "string" ? raw.description : "";
   const inputSchema =
     raw.inputSchema === undefined && !custom ? { type: "object", properties: {} } : raw.inputSchema;
-  if (
-    !isPlainRecord(inputSchema) ||
-    (inputSchema.type !== undefined && inputSchema.type !== "object")
-  ) {
-    throw new InternalError({
-      subtype: "invalid_catalog_response",
-      message: `Expected an object input schema for "${raw.name}"`,
-    });
-  }
+  assertInputSchema(inputSchema, raw.name, true);
   const policy = raw.policy;
   assertToolPolicy(policy, raw.name, "invalid_catalog_response");
   const group = deriveToolGroup(

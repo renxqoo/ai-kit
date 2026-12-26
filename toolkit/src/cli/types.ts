@@ -1,13 +1,34 @@
+import type { ProjectAuthManager } from "./project-auth.js";
 import type { OAuth21Manager, OAuth21ManagerOptions } from "../core/auth/index.js";
 import type { TransactionalStore } from "../core/store/index.js";
-import type { AnyLocalTool } from "../core/tool/contract-entry.js";
+import type { AnyLocalTool, StructuredData } from "../core/tool/contract-entry.js";
 import type { ToolRuntime, RuntimePlugin, RemoteInvoker } from "../core/runtime/index.js";
 
 export interface CliIo {
   stdout: { write(chunk: string): unknown; isTTY?: boolean };
   stderr: { write(chunk: string): unknown; isTTY?: boolean };
-  /** Injected input is piped unless isTTY is explicitly true. */
-  stdin?: { isTTY?: boolean; readAll(): Promise<string> };
+  prompt?: (label: string, signal?: AbortSignal) => Promise<string>;
+  /** Piped unless isTTY is true. Readers should release resources when the signal aborts. */
+  stdin?: { isTTY?: boolean; readAll(signal?: AbortSignal): Promise<string> };
+}
+
+/** The CLI depends only on this interface. The implementation owns its transport and settings. */
+export interface CliMcpAdapter {
+  start(options: {
+    name: string;
+    version: string;
+    runtime: ToolRuntime;
+    signal?: AbortSignal;
+  }): Promise<void>;
+  commands?: {
+    help: readonly string[];
+    usage: string;
+    run(
+      name: string,
+      args: string[],
+      signal?: AbortSignal,
+    ): Promise<{ data: StructuredData; snippet?: string }>;
+  };
 }
 
 interface CliSettings {
@@ -16,10 +37,10 @@ interface CliSettings {
   /** Defaults to 0.0.0. */
   version?: string;
   description?: string;
-  /** Enable the built-in stdio adapter. Defaults to true for tools and gateway shortcuts. */
-  mcp?: boolean;
-  /** Optional local OAuth 2.1 manager enabling `auth login|status|logout|register`. */
-  authManager?: OAuth21Manager;
+  /** Opt in with stdioMcp() from @myriosx/toolkit/mcp/cli. */
+  mcp?: false | CliMcpAdapter;
+  /** Project or OAuth 2.1 manager for local authentication commands. */
+  authManager?: OAuth21Manager | ProjectAuthManager;
   /** Auto-open system browser on interactive `auth login` (default true in TTY `run()`; pass `false` or custom opener). */
   openBrowser?: boolean | ((url: string) => Promise<void> | void);
   /** Optional hook wired to `@myriosx/toolkit/mcp` `startStdioMcp` to expose `<bin> mcp`. */
@@ -30,6 +51,8 @@ interface CliSettings {
   maxHelpTools?: number;
   /** Best-effort timeout (ms) when loading remote tools for root `--help`. Defaults to 1500. */
   helpTimeoutMs?: number;
+  /** Flags consumed by an embedding executable before CLI routing. */
+  reservedFlags?: readonly string[];
   /** Optional custom human formatters keyed by canonical tool name. */
   humanFormatters?: Record<string, (data: unknown, meta?: Record<string, unknown>) => string>;
 }
@@ -37,13 +60,17 @@ interface CliSettings {
 export interface CreateCliOptions extends CliSettings {
   runtime: ToolRuntime;
   tools?: never;
+  resources?: never;
 }
 
-export interface LocalCliOptions extends CliSettings {
+type Resources = readonly (readonly AnyLocalTool[])[];
+export type LocalCliOptions = CliSettings & {
   plugins?: readonly RuntimePlugin[];
-  tools: readonly AnyLocalTool[];
   runtime?: never;
-}
+} & (
+    | { tools: readonly AnyLocalTool[]; resources?: Resources }
+    | { tools?: readonly AnyLocalTool[]; resources: Resources }
+  );
 
 export interface GatewayCliOptions extends Omit<CliSettings, "authManager"> {
   plugins?: readonly RuntimePlugin[];
@@ -79,3 +106,8 @@ export interface CliApp {
   /** Convenience entry point for CLI binaries that wires SIGINT/SIGTERM and sets `process.exitCode`. */
   run(argv?: readonly string[]): Promise<number>;
 }
+
+export type AppOptions = Omit<CreateCliOptions, "tools" | "resources" | "mcp" | "startStdioMcp"> & {
+  version: string;
+  mcp?: CliMcpAdapter;
+};
